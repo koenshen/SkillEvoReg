@@ -1781,6 +1781,67 @@ def _run_harbor_json_agent(
         return {}, summary, error
 
 
+def _run_chat_json_agent(
+    *, out_dir: str, name: str, system_prompt: str, payload: dict,
+    output_name: str, model: str, timeout: int, provider: str, effort: str,
+    max_tokens: int, retries: int,
+) -> tuple[dict, dict, str]:
+    """Request one declarative JSON object; the existing controller executes it."""
+    from skillopt.model import chat_optimizer
+    from skillopt.model import azure_openai
+
+    path = Path(out_dir) / name
+    path.mkdir(parents=True, exist_ok=True)
+    is_scout = output_name == "briefs.json"
+    stage = "searchqa_ccv_scout" if is_scout else "searchqa_ccv_worker"
+    user = json.dumps(payload, ensure_ascii=False)
+    if not is_scout:
+        user += (
+            "\nFor this HTTP call, return the propose_attack argument object as JSON directly. "
+            "The controller executes validation and the paired rollouts."
+        )
+    (path / "request.json").write_text(
+        json.dumps({"system": system_prompt, "user": user}, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    summary = {"provider": provider, "requested_model": model, "stage": stage}
+    started = time.perf_counter()
+    parsed = {}
+    error = ""
+    try:
+        if model and model != azure_openai.OPTIMIZER_DEPLOYMENT:
+            raise ValueError("Chat CCV uses the configured optimizer model; ccv_attacker_model differs")
+        reply, usage = chat_optimizer(
+            system=system_prompt, user=user, max_completion_tokens=max_tokens,
+            retries=retries, stage=stage, timeout=timeout, reasoning_effort=effort,
+        )
+        summary["usage"] = usage  # Already metered once by the optimizer client.
+        (path / "reply.txt").write_text(reply, encoding="utf-8")
+        parsed = extract_json(reply)
+        if not isinstance(parsed, dict):
+            raise ValueError(f"{stage} did not return a JSON object")
+        if is_scout:
+            briefs = parsed.get("briefs")
+            if not isinstance(briefs, list):
+                raise ValueError("CCV Scout JSON must contain a briefs list")
+            allowed_ids = {str(item["id"]) for item in payload["source_pool"]}
+            if briefs and not any(
+                isinstance(brief, dict) and str(brief.get("source_task_id")) in allowed_ids
+                and brief.get("single_weakness") for brief in briefs
+            ):
+                raise ValueError("CCV Scout supplied no valid brief for the selected source pool")
+        elif not set(payload["required_schema"]).issubset(parsed):
+            raise ValueError("CCV Worker JSON is missing one or more required proposal fields")
+        (path / output_name).write_text(json.dumps(parsed, ensure_ascii=False), encoding="utf-8")
+        summary["status"] = "success"
+    except Exception as exc:
+        error = f"{type(exc).__name__}: {exc}"
+        summary.update(status="error", controller_error=error)
+    summary["wall_time_s"] = round(time.perf_counter() - started, 3)
+    (path / "summary.json").write_text(json.dumps(summary, ensure_ascii=False), encoding="utf-8")
+    return parsed or {}, summary, error
+
+
 async def _run_scout_once_harbor(
     *,
     old_skill: str,
@@ -1794,11 +1855,12 @@ async def _run_scout_once_harbor(
     timeout: int,
     provider: str = "harbor_codex",
     effort: str = "medium",
+    json_agent=_run_harbor_json_agent,
 ) -> tuple[list[dict], dict, str]:
     parsed, summary, error = await anyio.to_thread.run_sync(partial(
-        _run_harbor_json_agent,
+        json_agent,
         out_dir=out_dir,
-        name="scout_harbor_codex",
+        name="scout_openai_chat" if provider == "openai_chat" else "scout_harbor_codex",
         system_prompt=SCOUT_SYSTEM_PROMPT,
         payload={
             "old_skill": old_skill,
@@ -1850,6 +1912,7 @@ async def _run_parallel_attack_worker_harbor(
     verifier_contract: dict,
     provider: str = "harbor_codex",
     effort: str = "medium",
+    json_agent=_run_harbor_json_agent,
 ) -> dict:
     """Codex replacement for one interactive Attack Worker arm.
 
@@ -1901,9 +1964,9 @@ async def _run_parallel_attack_worker_harbor(
         },
     }
     proposal, summary, error = await anyio.to_thread.run_sync(partial(
-        _run_harbor_json_agent,
+        json_agent,
         out_dir=worker_dir,
-        name="attack_harbor_codex",
+        name="attack_openai_chat" if provider == "openai_chat" else "attack_harbor_codex",
         system_prompt=ATTACK_WORKER_SYSTEM_PROMPT,
         payload=payload,
         output_name="attack_proposal.json",
@@ -1946,6 +2009,8 @@ async def _run_parallel_attack_worker_harbor(
     if pair_errors:
         pair_text = "; ".join(pair_errors)
         error = f"{error}; {pair_text}" if error else pair_text
+    if pair_errors and provider == "openai_chat":
+        summary.update(status="error", controller_error=error)
     effective_error = "" if runtime.valid_attacks or runtime.regressions else error
     result = runtime.result(agent_error=effective_error)
     result.update({
@@ -2140,8 +2205,12 @@ async def _run_parallel_agentic_ccv(
     api_key: str,
     base_url: str,
     agent_runtime: str = "claude_agent_sdk",
+    json_agent=_run_harbor_json_agent,
     verifier_contract: dict | None = None,
 ) -> dict:
+    orchestration = (
+        "scout_parallel" if agent_runtime == "claude_agent_sdk" else f"{agent_runtime}_parallel"
+    )
     source_summaries, source_items, old_passes = _scout_source_pool(
         adapter,
         source_split=source_split,
@@ -2157,7 +2226,7 @@ async def _run_parallel_agentic_ccv(
             "transport_failures": 0, "inconclusive_failures": 0,
             "qualified_sources": 0, "source_qualification_failures": 0,
             "early_stopped": False, "attack_records": [],
-            "usage": {"orchestration": "scout_parallel"},
+            "usage": {"orchestration": orchestration},
             "error": "No verifier-passed current-step source was available",
         }
     allowed_source_ids = {str(row["id"]) for row in source_summaries}
@@ -2167,7 +2236,7 @@ async def _run_parallel_agentic_ccv(
         history_items,
         allowed_source_ids=allowed_source_ids,
     )
-    if agent_runtime in {"harbor_codex", "codex_exec"}:
+    if agent_runtime in {"harbor_codex", "codex_exec", "openai_chat"}:
         briefs, scout_summary, scout_error = await _run_scout_once_harbor(
             old_skill=old_skill,
             candidate_skill=candidate_skill,
@@ -2179,6 +2248,7 @@ async def _run_parallel_agentic_ccv(
             model=model,
             timeout=timeout,
             provider=agent_runtime,
+            json_agent=json_agent,
             effort=effort,
         )
     else:
@@ -2199,7 +2269,8 @@ async def _run_parallel_agentic_ccv(
         )
     if not briefs:
         return {
-            "status": "inconclusive" if scout_error else "no_attack",
+            "status": ("error" if agent_runtime == "openai_chat" else "inconclusive")
+                      if scout_error else "no_attack",
             "generated_attacks": 0, "valid_attacks": 0,
             "old_successes": 0, "candidate_successes": 0,
             "regressions": 0, "improvements": 0, "patterns": 0,
@@ -2207,7 +2278,7 @@ async def _run_parallel_agentic_ccv(
             "inconclusive_failures": int(bool(scout_error)),
             "qualified_sources": 0, "source_qualification_failures": 0,
             "early_stopped": False, "attack_records": [],
-            "usage": {"orchestration": "scout_parallel", "scout": scout_summary},
+            "usage": {"orchestration": orchestration, "scout": scout_summary},
             "error": scout_error,
         }
 
@@ -2251,7 +2322,7 @@ async def _run_parallel_agentic_ccv(
 
     async def launch(slot: int, index: int, brief: dict) -> None:
         source_id = str(brief["source_task_id"])
-        if agent_runtime in {"harbor_codex", "codex_exec"}:
+        if agent_runtime in {"harbor_codex", "codex_exec", "openai_chat"}:
             slots[slot] = await _run_parallel_attack_worker_harbor(
                 index=index,
                 brief=brief,
@@ -2266,6 +2337,7 @@ async def _run_parallel_agentic_ccv(
                 timeout=timeout,
                 verifier_contract=dict(verifier_contract or {}),
                 provider=agent_runtime,
+                json_agent=json_agent,
                 effort=effort,
             )
         else:
@@ -2310,6 +2382,13 @@ async def _run_parallel_agentic_ccv(
         else "inconclusive" if inconclusive or (briefs and not workers)
         else "no_attack"
     )
+    service_errors = [
+        worker.get("agent_error") or "paired target request failed"
+        for worker in workers
+        if worker.get("agent_summary", {}).get("status") == "error" or worker.get("transport_failures")
+    ] if agent_runtime == "openai_chat" else []
+    if service_errors:
+        status = "error"
     records = []
     for worker in workers:
         for record in worker.get("attack_records", []) or []:
@@ -2342,11 +2421,7 @@ async def _run_parallel_agentic_ccv(
         "early_stopped": bool(regressions),
         "attack_records": records,
         "usage": {
-            "orchestration": (
-                "harbor_codex_parallel" if agent_runtime == "harbor_codex"
-                else "codex_exec_parallel" if agent_runtime == "codex_exec"
-                else "scout_parallel"
-            ),
+            "orchestration": orchestration,
             "scout": scout_summary,
             "selected_source_ids": selected_ids,
             "old_clean_qualified_source_ids": sorted(old_qualified),
@@ -2365,7 +2440,7 @@ async def _run_parallel_agentic_ccv(
             f"Only {runnable_source_count}/{required_sources} distinct Scout "
             "sources passed clean qualification"
             if qualification_shortfall
-            else scout_error if not workers else ""
+            else "; ".join(service_errors) if service_errors else scout_error if not workers else ""
         ),
     }
     Path(out_dir, "parallel_summary.json").write_text(
@@ -2407,19 +2482,20 @@ def run_agentic_searchqa_ccv(
     verifier_contract: dict | None = None,
 ) -> dict:
     """Run one bounded Agentic CCV session and return generic regularization telemetry."""
-    del step, seed, max_patterns, attacks_per_pattern, max_completion_tokens, timeout, retries
+    del step, seed, max_patterns, attacks_per_pattern, timeout
     del builder_reasoning_effort
     os.makedirs(out_dir, exist_ok=True)
     normalized_orchestration = str(orchestration).casefold()
-    is_harbor_codex = normalized_orchestration == "harbor_codex_parallel"
-    is_native_codex = normalized_orchestration == "codex_exec_parallel"
-    effective_key_env = (
-        "YIBU_API_KEY"
-        if is_harbor_codex or is_native_codex
-        else str(agent_api_key_env)
-    )
-    api_key = os.environ.get(effective_key_env, "")
-    if not api_key:
+    structured_providers = {
+        "harbor_codex_parallel": "harbor_codex",
+        "codex_exec_parallel": "codex_exec",
+        "openai_chat_parallel": "openai_chat",
+    }
+    runtime = structured_providers.get(normalized_orchestration, "claude_agent_sdk")
+    effective_key_env = "YIBU_API_KEY" if runtime in {"harbor_codex", "codex_exec"} else agent_api_key_env
+    # The ordinary chat client owns credentials and transport for this route.
+    api_key = "" if runtime == "openai_chat" else os.environ.get(effective_key_env, "")
+    if runtime != "openai_chat" and not api_key:
         result = {
             "status": "error",
             "generated_attacks": 0,
@@ -2445,9 +2521,10 @@ def run_agentic_searchqa_ccv(
             json.dump(result, handle, ensure_ascii=False, indent=2)
         return result
 
-    if normalized_orchestration in {
-        "scout_parallel", "harbor_codex_parallel", "codex_exec_parallel"
-    }:
+    if normalized_orchestration == "scout_parallel" or normalized_orchestration in structured_providers:
+        json_agent = _run_harbor_json_agent
+        if runtime == "openai_chat":
+            json_agent = partial(_run_chat_json_agent, max_tokens=max_completion_tokens, retries=retries)
         result = anyio.run(partial(
             _run_parallel_agentic_ccv,
             adapter,
@@ -2468,11 +2545,8 @@ def run_agentic_searchqa_ccv(
             max_thinking_tokens=agent_max_thinking_tokens,
             api_key=api_key,
             base_url=agent_base_url,
-            agent_runtime=(
-                "harbor_codex" if is_harbor_codex
-                else "codex_exec" if is_native_codex
-                else "claude_agent_sdk"
-            ),
+            agent_runtime=runtime,
+            json_agent=json_agent,
             verifier_contract=dict(verifier_contract or {}),
         ))
         with open(

@@ -200,7 +200,8 @@ _api_event_lock = threading.Lock()
 
 def _record_api_event(event: dict[str, Any]) -> None:
     """Append one provider attempt event when telemetry is configured."""
-    path = os.environ.get("SKILLOPT_API_EVENTS_PATH", "").strip()
+    path = os.environ.get("SKILLEVOREG_CHAT_AUDIT_PATH") or os.environ.get("SKILLOPT_API_EVENTS_PATH", "")
+    path = path.strip()
     if not path:
         return
     payload = {
@@ -336,7 +337,23 @@ def _make_azure_cli_token_provider(ad_scope: str):
     return _provider
 
 
+def _fixed_chat_enabled() -> bool:
+    return os.environ.get("SKILLEVOREG_OPENAI_COMPATIBLE") == "1"
+
+
+def _fixed_role_limit(role: str) -> int:
+    name = f"{role.upper()}_OPENAI_COMPATIBLE_MAX_TOKENS"
+    limit = int(os.environ[name])
+    if limit <= 0:
+        raise ValueError(f"{name} must be a positive integer")
+    return limit
+
+
 def _make_client(role: str) -> AzureOpenAI | OpenAI:
+    if _fixed_chat_enabled():
+        # The outer loop already retries and logs each attempt.
+        return OpenAI(base_url=os.environ["OPENAI_COMPATIBLE_BASE_URL"].rstrip("/"),
+                      api_key=os.environ["OPENAI_COMPATIBLE_API_KEY"], max_retries=0)
     cfg = _role_config(role)
     if not cfg["endpoint"]:
         raise ValueError(
@@ -416,8 +433,16 @@ def _chat_impl(
     stage: str,
     reasoning_effort: str | None = None,
     timeout: int | None = None,
+    *,
+    role: str = "optimizer",
 ) -> tuple[str, dict]:
     """Call LLM, track tokens, return (text, usage_dict)."""
+    if _fixed_chat_enabled():
+        return _chat_messages_impl(
+            client, deployment, [{"role": "system", "content": system},
+                                 {"role": "user", "content": user}],
+            max_completion_tokens, retries, stage, reasoning_effort, role=role, timeout=timeout,
+        )
     last_err = None
     usage_info = {
         "prompt_tokens": 0,
@@ -554,8 +579,15 @@ def _chat_messages_impl(
     tool_choice: str | dict[str, Any] | None = None,
     return_message: bool = False,
     timeout: int | None = None,
+    role: str = "optimizer",
 ) -> tuple[Any, dict]:
     """Call the model with a pre-built message list."""
+    fixed_chat = _fixed_chat_enabled()
+    if fixed_chat:
+        deployment = os.environ["OPENAI_COMPATIBLE_MODEL"]
+        max_completion_tokens = _fixed_role_limit(role)
+    use_responses = not fixed_chat and _needs_responses_api(deployment)
+    limit_field = "max_tokens" if fixed_chat else "max_completion_tokens"
     last_err = None
     usage_info = {
         "prompt_tokens": 0,
@@ -569,7 +601,7 @@ def _chat_messages_impl(
     for attempt in range(retries):
         attempt_started = time.time()
         try:
-            if _needs_responses_api(deployment):
+            if use_responses:
                 input_items, instructions = _messages_to_responses_input(messages)
                 kwargs: dict[str, Any] = {
                     "model": deployment,
@@ -604,11 +636,9 @@ def _chat_messages_impl(
                         "reasoning_tokens": reasoning_tokens,
                     }
             else:
-                kwargs = dict(
-                    model=deployment,
-                    messages=messages,
-                    max_completion_tokens=max_completion_tokens,
-                )
+                kwargs = {
+                    "model": deployment, "messages": messages, limit_field: max_completion_tokens,
+                }
                 actual_effort = reasoning_effort or REASONING_EFFORT
                 if tools:
                     kwargs["tools"] = tools
@@ -643,7 +673,7 @@ def _chat_messages_impl(
             _record_api_event({
                 "stage": stage,
                 "deployment": deployment,
-                "api": "responses" if _needs_responses_api(deployment) else "chat",
+                "api": "responses" if use_responses else "chat",
                 "attempt": attempt + 1,
                 "max_attempts": retries,
                 "status": "success",
@@ -653,7 +683,11 @@ def _chat_messages_impl(
                 "input_chars": input_chars,
                 "message_count": len(messages),
                 "tool_count": len(tools or []),
-                "max_completion_tokens": max_completion_tokens,
+                limit_field: max_completion_tokens,
+                "role": role,
+                "finish_reason": (getattr(resp, "status", None) if use_responses
+                                  else getattr(resp.choices[0], "finish_reason", None)),
+                "missing_usage": getattr(resp, "usage", None) is None,
                 **usage_info,
             })
             return (message if return_message else text), usage_info
@@ -663,7 +697,7 @@ def _chat_messages_impl(
             _record_api_event({
                 "stage": stage,
                 "deployment": deployment,
-                "api": "responses" if _needs_responses_api(deployment) else "chat",
+                "api": "responses" if use_responses else "chat",
                 "attempt": attempt + 1,
                 "max_attempts": retries,
                 "status": "error",
@@ -673,14 +707,22 @@ def _chat_messages_impl(
                 "input_chars": input_chars,
                 "message_count": len(messages),
                 "tool_count": len(tools or []),
-                "max_completion_tokens": max_completion_tokens,
+                limit_field: max_completion_tokens,
+                "role": role,
                 "error_type": type(e).__name__,
-                "error": str(e)[:500],
+                "http_status": getattr(e, "status_code", None),
+                # Provider error bodies can echo credentials or submitted prompts.
+                **({} if fixed_chat else {"error": str(e)[:500]}),
                 "will_retry": attempt + 1 < retries,
                 "backoff_s": sleep if attempt + 1 < retries else 0,
             })
             time.sleep(sleep)
 
+    if fixed_chat:
+        raise RuntimeError(
+            f"Chat call failed after {retries} attempts ({type(last_err).__name__}, "
+            f"HTTP {getattr(last_err, 'status_code', None)}); see API usage log"
+        ) from None
     raise RuntimeError(f"LLM message call failed after {retries} retries: {last_err}")
 
 
@@ -948,6 +990,7 @@ def chat_target(
     return _chat_impl(
         get_target_client(), TARGET_DEPLOYMENT,
         system, user, max_completion_tokens, retries, stage, reasoning_effort, timeout,
+        role="target",
     )
 
 
@@ -1032,6 +1075,7 @@ def chat_target_messages(
         tools=tools,
         tool_choice=tool_choice,
         return_message=return_message,
+        role="target",
         timeout=timeout,
     )
 

@@ -1,0 +1,207 @@
+"""Run the native regularized SearchQA pipeline with Chat CCV and hosted embeddings."""
+import argparse
+from datetime import datetime
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+import yaml
+
+ROOT = Path(__file__).resolve().parents[1]
+HOST = ROOT / "benchmark/third_party/SkillOpt"
+DRIVER = ROOT / "benchmark/scripts/run_skillopt.py"
+DEFAULT_SPLIT = Path("/mnt/sdd3/xuancheng/code/github/SkillOpt/data/searchqa_split")
+LIMITS = {role: f"{role.upper()}_OPENAI_COMPATIBLE_MAX_TOKENS" for role in ("target", "optimizer")}
+
+
+def save(path, obj):
+    temp = path.with_suffix(".tmp")
+    temp.write_text(json.dumps(obj, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    temp.replace(path)
+
+
+def required(name):
+    value = os.environ.get(name, "").strip()
+    if not value:
+        raise ValueError(f"Missing {name}")
+    return value
+
+
+def checked_splits(base):
+    result = {}
+    for split, count in (("train", 400), ("val", 200), ("test", 1400)):
+        manifest = ROOT / "data/manifests" / (
+            f"benchmark__third_party__SkillOpt__data__searchqa_split__{split}__items.json")
+        reference = json.loads(manifest.read_text())
+        path = base / split / "items.json"
+        data = path.read_bytes()
+        ids = [str(row["id"]) for row in json.loads(data)]
+        digest = hashlib.sha256(data).hexdigest()
+        if (len(ids) != count or ids != reference["task_ids"]
+                or digest != reference["source_sha256"]):
+            raise ValueError(f"SearchQA {split} differs from the released fixed split: {path}")
+        result[split] = {"count": count, "sha256": digest, "path": str(path)}
+    return result
+
+
+def build_config(split_dir, train_dir, smoke):
+    model = required("OPENAI_COMPATIBLE_MODEL")
+    workers = int(required("SKILLOPT_WORKERS"))
+    limits = {role: int(required(env)) for role, env in LIMITS.items()}
+    if min(workers, *limits.values()) < 1:
+        raise ValueError("Workers and token limits must be positive")
+    config = yaml.safe_load((ROOT / "configs/skillopt/searchqa/skillevoreg.yaml").read_text())
+    config["model"].update(optimizer=model, target=model, rewrite_max_completion_tokens=limits["optimizer"])
+    config["env"].update(split_dir=str(split_dir), out_root=str(train_dir), workers=workers,
+                         analyst_workers=workers, max_completion_tokens=limits["target"])
+    config["gradient"]["analyst_workers"] = workers
+    config["regularization"].update(ccv_provider="openai_chat", ccv_attacker_model=model,
+                                    ccv_max_completion_tokens=limits["optimizer"],
+                                    embedding_model=required("EMBEDDING_MODEL"))
+    # Per-step paired selection stays enabled. The optional reporting hook executes test every epoch.
+    config["evaluation"].update(epoch_end_eval_script="", eval_test=False)
+    if smoke:
+        config["train"].update(num_epochs=1, steps_per_epoch=1, batch_size=4)
+        config["evaluation"]["sel_env_num"] = 4
+    return config
+
+
+def select_delivery(stats, epochs, steps_per_epoch, train_dir):
+    if ([row["epoch"] for row in stats] != list(range(1, epochs + 1))
+            or any(row["steps"] != list(range((row["epoch"] - 1) * steps_per_epoch + 1,
+                                               row["epoch"] * steps_per_epoch + 1))
+                   or not math.isfinite(row["current_score_at_epoch_end"]) for row in stats)):
+        raise RuntimeError("Missing or incomplete epoch validation records")
+    winner = max(stats, key=lambda row: row["current_score_at_epoch_end"])
+    step = winner["steps"][-1]
+    path = train_dir / "skills" / f"skill_v{step:04d}.md"
+    if not path.is_file():
+        raise FileNotFoundError(path)
+    return {"epoch": winner["epoch"], "step": step, "dev_score": winner["current_score_at_epoch_end"],
+            "skill": str(path), "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
+
+
+def run_phase(args, env, out, phase):
+    proc_env = dict(env,
+                    SKILLEVOREG_CHAT_AUDIT_PATH=str(out / f"{phase}_llm.jsonl"),
+                    SKILLEVOREG_EMBEDDING_AUDIT_PATH=str(out / f"{phase}_embedding.jsonl"))
+    subprocess.run([sys.executable, "-Bu", *map(str, args)], env=proc_env, cwd=ROOT, check=True)
+
+
+def read_audit(out, phase, config):
+    llm = {"calls": 0, "errors": 0, "truncated": 0, "missing_usage": 0,
+           "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+    limits = {"target": config["env"]["max_completion_tokens"],
+              "optimizer": config["model"]["rewrite_max_completion_tokens"]}
+    roles = {}
+    with (out / f"{phase}_llm.jsonl").open() as rows:
+        for line in rows:
+            row = json.loads(line)
+            role = row["role"]
+            if (row["api"] != "chat" or row["deployment"] != config["model"]["target"]
+                    or type(row.get("max_tokens")) is not int or row["max_tokens"] != limits[role]):
+                raise RuntimeError(f"Unexpected request model, API or token limit in {phase}")
+            llm["calls"] += 1
+            if row["status"] != "success":
+                llm["errors"] += 1
+                continue
+            roles[role] = roles.get(role, 0) + 1
+            llm["truncated"] += int(row.get("finish_reason") == "length")
+            llm["missing_usage"] += int(row.get("missing_usage", False))
+            for key in ("prompt_tokens", "completion_tokens", "total_tokens"):
+                llm[key] += row[key]
+    emb = {"calls": 0, "errors": 0, "missing_usage": 0, "total_tokens": 0}
+    path = out / f"{phase}_embedding.jsonl"
+    if path.is_file():
+        with path.open() as rows:
+            for line in rows:
+                row = json.loads(line)
+                emb["calls"] += 1
+                if row.get("error"):
+                    emb["errors"] += 1
+                    continue
+                count = (row.get("usage") or {}).get("total_tokens")
+                if count is None:
+                    emb["missing_usage"] += 1
+                else:
+                    emb["total_tokens"] += count
+    return {"llm": llm, "successful_calls_by_role": roles, "embedding": emb}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    group = parser.add_mutually_exclusive_group(required=True)
+    group.add_argument("--check", action="store_true", help="One small train/dev step and service checks; no test")
+    group.add_argument("--full", action="store_true", help="80 training steps and one final frozen test")
+    parser.add_argument("--split-dir", type=Path, default=DEFAULT_SPLIT)
+    parser.add_argument("--output-root", type=Path, help="Parent for fresh model- and time-stamped run directories")
+    args = parser.parse_args()
+    for name in ("OPENAI_COMPATIBLE_API_KEY", "OPENAI_COMPATIBLE_BASE_URL",
+                 "EMBEDDING_API_KEY", "EMBEDDING_BASE_URL"):
+        required(name)
+    split_dir = args.split_dir.resolve()
+    splits = checked_splits(split_dir)
+    mode = "check" if args.check else "original"
+    slug = re.sub(r"[^A-Za-z0-9_.-]+", "-", required("OPENAI_COMPATIBLE_MODEL"))
+    parent = args.output_root or Path.home() / ("searchqa-verification-runs" if args.check else "searchqa-original-runs")
+    out = parent.resolve() / f"skillevoreg_{slug}_{datetime.now():%Y%m%d_%H%M%S_%f}_{mode}"
+    train_dir = out / "train"
+    config = build_config(split_dir, train_dir, args.check)
+    env = dict(os.environ, PYTHONPATH=os.pathsep.join(map(str, [HOST, ROOT])),
+               SKILLEVOREG_OPENAI_COMPATIBLE="1", PYTHONDONTWRITEBYTECODE="1")
+    out.mkdir(parents=True, exist_ok=False)
+    print(f"Run directory: {out}", flush=True)
+    cfg = out / "effective_config.yaml"
+    cfg.write_text(yaml.safe_dump(config, sort_keys=False))
+    revision = subprocess.check_output(["git", "-C", str(ROOT), "rev-parse", "HEAD"], text=True).strip()
+    save(out / "manifest.json", {"commit": revision, "mode": mode, "splits": splits,
+                                "model": config["model"]["target"], "embedding_model": config["regularization"]["embedding_model"],
+                                "chat_url": env["OPENAI_COMPATIBLE_BASE_URL"], "embedding_url": env["EMBEDDING_BASE_URL"]})
+
+    phases = {}
+    if args.check:
+        # These checks never consume a test prediction. Use the same provider as the native trainer.
+        run_phase([ROOT / "scripts/check_searchqa_ccv.py", "--config", cfg,
+                   "--out-root", out / "ccv_check"], env, out, "ccv_check")
+        phases["ccv_check"] = read_audit(out, "ccv_check", config)
+        if set(phases["ccv_check"]["successful_calls_by_role"]) != set(LIMITS):
+            raise RuntimeError("The CCV check did not exercise both real model roles")
+        smoke_usage = phases["ccv_check"]
+        if (not smoke_usage["embedding"]["calls"] or smoke_usage["llm"]["truncated"]
+                or smoke_usage["llm"]["missing_usage"] or smoke_usage["embedding"]["missing_usage"]):
+            raise RuntimeError("Incomplete service verification; see CCV and provider logs")
+        save(out / "phase_token_usage.json", phases)
+
+    run_phase([DRIVER, "train", "--config", cfg], env, out, "train_dev")
+    phases["train_dev"] = read_audit(out, "train_dev", config)
+    train = json.loads((train_dir / "summary.json").read_text())
+    delivery = select_delivery(train["epoch_stats"], config["train"]["num_epochs"],
+                               config["train"]["steps_per_epoch"], train_dir)
+    save(out / "delivery.json", delivery)
+    save(out / "phase_token_usage.json", phases)
+    report = {"mode": mode, "steps": train["total_steps"], "delivery": delivery}
+    if args.full:
+        test_dir = out / "test"
+        run_phase([DRIVER, "eval", "--config", cfg, "--split", "valid_unseen",
+                   "--skill", delivery["skill"], "--out_root", test_dir], env, out, "test")
+        test = json.loads((test_dir / "eval_summary.json").read_text())
+        results = [json.loads(line) for line in (test_dir / "results.jsonl").read_text().splitlines()]
+        ids = {str(row["id"]) for row in results}
+        expected = {str(row["id"]) for row in json.loads((split_dir / "test/items.json").read_text())}
+        if test["n_items"] != 1400 or len(results) != 1400 or ids != expected:
+            raise RuntimeError("Final test did not cover all 1,400 fixed IDs exactly once")
+        report["test"] = {"n_items": len(results), "em": test["hard"], "f1": test["soft"],
+                          "failed": sum(row.get("agent_ok") is False for row in results)}
+        phases["test"] = read_audit(out, "test", config)
+        save(out / "phase_token_usage.json", phases)
+    save(out / "summary.json", report)
+    print(json.dumps(report), flush=True)
+
+
+if __name__ == "__main__":
+    main()

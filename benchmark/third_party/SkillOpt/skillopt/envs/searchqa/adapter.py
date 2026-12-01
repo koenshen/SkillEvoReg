@@ -95,28 +95,17 @@ class SearchQAAdapter(EnvAdapter):
     def run_ccv(self, **kwargs) -> dict:
         """Run the SearchQA-specific, verifier-backed CCV provider."""
         provider = str(kwargs.pop("provider", "legacy") or "legacy").lower()
-        if provider in {
-            "claude_agent_sdk", "claude_agent_sdk_parallel", "harbor_codex",
-            "codex_exec",
-        }:
-            from skillopt.envs.searchqa.agentic_ccv import (
-                run_agentic_searchqa_ccv,
-            )
+        orchestration = {
+            "claude_agent_sdk": "sequential",
+            "claude_agent_sdk_parallel": "scout_parallel",
+            "harbor_codex": "harbor_codex_parallel",
+            "codex_exec": "codex_exec_parallel",
+            "openai_chat": "openai_chat_parallel",
+        }.get(provider)
+        if orchestration:
+            from skillopt.envs.searchqa.agentic_ccv import run_agentic_searchqa_ccv
 
-            return run_agentic_searchqa_ccv(
-                self,
-                orchestration=(
-                    "harbor_codex_parallel"
-                    if provider == "harbor_codex"
-                    else "codex_exec_parallel"
-                    if provider == "codex_exec"
-                    else
-                    "scout_parallel"
-                    if provider == "claude_agent_sdk_parallel"
-                    else "sequential"
-                ),
-                **kwargs,
-            )
+            return run_agentic_searchqa_ccv(self, orchestration=orchestration, **kwargs)
         if provider != "legacy":
             raise ValueError(f"unknown SearchQA CCV provider: {provider}")
         from skillopt.envs.searchqa.ccv import run_searchqa_ccv

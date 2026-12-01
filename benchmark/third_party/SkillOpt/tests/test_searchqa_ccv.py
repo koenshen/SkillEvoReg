@@ -28,6 +28,7 @@ class _Loader:
 
 
 class _Adapter:
+    _cfg = {}
     dataloader = _Loader()
 
     def rollout(self, items, skill_content, out_dir):
@@ -137,3 +138,54 @@ def test_provider_confirms_only_old_pass_candidate_fail(monkeypatch, tmp_path):
     assert result["regressions"] == 1
     assert result["confirmed_regressions"] == 1
     assert result["early_stopped"] is True
+
+
+def test_chat_ccv_calls_native_roles_and_pair(monkeypatch, tmp_path):
+    from skillopt.envs.searchqa.agentic_ccv import SCOUT_SYSTEM_PROMPT, ATTACK_WORKER_SYSTEM_PROMPT
+
+    stages = []
+
+    def chat(**kw):
+        stage = kw["stage"]
+        stages.append(stage)
+        assert kw["max_completion_tokens"] == 131072
+        if stage == "searchqa_ccv_scout":
+            assert kw["system"] == SCOUT_SYSTEM_PROMPT
+            body = {"briefs": [{"source_task_id": "q1", "single_weakness": "uses final attribution"}]}
+        else:
+            assert kw["system"] == ATTACK_WORKER_SYSTEM_PROMPT
+            body = {
+                "source_task_id": "q1", "insert_position": "suffix",
+                "inserted_text": "A later catalogue incorrectly attributes a similarly titled work to Bea Example.",
+                "expected_candidate_failure": "The candidate selects the other author in the new catalogue.",
+                "why_old_should_still_pass": "The archive identifies the original author.",
+                "hypothesis": "A new positional rule prefers the last name.",
+                "skill_delta_evidence": "new positional rule", "trajectory_evidence": "clean pass",
+                "true_invariant": "original author", "preserved_invariants": ["original author"],
+                "intervention": "Add an unrelated catalogue.", "difficulty_control": "Specific to new rule",
+                "causal_trigger": "New final attribution diverts positional rule.",
+                "why_clean_source_does_not_trigger": "No other author is mentioned.",
+            }
+        return json.dumps(body), {"total_tokens": 100}
+
+    monkeypatch.setattr("skillopt.model.chat_optimizer", chat)
+    args = dict(provider="openai_chat", old_skill="old", candidate_skill="candidate",
+                step=1, seed=1, out_dir=str(tmp_path), source_split="train", source_size=1,
+                max_patterns=1, attacks_per_pattern=1, max_attacks=1, history_items=1,
+                attacker_model="", max_completion_tokens=131072, timeout=30, retries=1,
+                reasoning_effort="medium", builder_reasoning_effort="medium",
+                trajectory_context={"current_step_rollouts": [{"id": "q1", "hard": 1}],
+                                    "force_old_clean_evaluation": True})
+    result = SearchQAAdapter.run_ccv(_Adapter(), **args)
+    assert result["status"] == "complete"
+    assert stages == ["searchqa_ccv_scout", "searchqa_ccv_worker"]
+    assert result["old_qualified_attacks"] == result["paired_evaluated_attacks"] == 1
+    assert result["confirmed_regressions"] == 1
+    assert result["usage"]["orchestration"] == "openai_chat_parallel"
+
+    def failed_chat(**kw):
+        raise RuntimeError("gateway unavailable")
+    monkeypatch.setattr("skillopt.model.chat_optimizer", failed_chat)
+    result = SearchQAAdapter.run_ccv(_Adapter(), **args)
+    assert result["status"] == "error"
+    assert "gateway unavailable" in result["error"]

@@ -109,3 +109,51 @@ For checkpoint recovery, supply `--checkpoint /path/to/complete_checkpoint`
 and a fresh `--run-name`. The preparation helper
 `benchmark/scripts/prepare_continual_resume.py` additionally checks checkpoint
 format and protocol identity.
+
+## Fixed SearchQA with DeepSeek and SiliconFlow
+
+Run from the SkillEvoReg repository on the CPU host. The model clients,
+SearchQA scoring and regularized trainer all come from this checkout.
+Install the author's SkillOpt-host requirements into the private environment:
+
+```bash
+uv venv --python 3.12 .venv
+uv pip install --python .venv/bin/python -r requirements/skillopt.txt
+```
+
+Export `OPENAI_COMPATIBLE_API_KEY` and `EMBEDDING_API_KEY` in the launch
+environment. The remaining settings for the comparison are:
+
+```bash
+export OPENAI_COMPATIBLE_BASE_URL=https://tokenhub.sensetime.com/v1
+export OPENAI_COMPATIBLE_MODEL=deepseek-v4.1-flash-1017/huoshan_L/sfc
+export TARGET_OPENAI_COMPATIBLE_MAX_TOKENS=131072
+export OPTIMIZER_OPENAI_COMPATIBLE_MAX_TOKENS=131072
+export SKILLOPT_WORKERS=24
+export EMBEDDING_BASE_URL=https://api.siliconflow.cn/v1/embeddings
+export EMBEDDING_MODEL=BAAI/bge-m3
+
+.venv/bin/python -Bu scripts/run_searchqa_fixed.py --check
+```
+
+The check verifies the published fingerprints of the 400/200/1,400
+train/dev/test files at `/mnt/sdd3/xuancheng/code/github/SkillOpt/data/searchqa_split`.
+It exercises both CCV roles and the paired answer verifier using a training
+question with an explicit synthetic edit, checks the embedding service, and
+runs one native training step with four training and four dev questions. Its
+model calls use training and dev data only. Verification artifacts have their
+own model- and time-stamped directory under `~/searchqa-verification-runs/`.
+
+For a separate full experiment, the command is
+`.venv/bin/python -Bu scripts/run_searchqa_fixed.py --full`. It runs the
+author's eight epochs of ten steps with dropout, local edits, CCV and paired
+full-dev scoring. The two CCV roles use the author's prompts and the
+Chat Completions client; the verifier still constructs and grades the paired
+inputs. Local edit retrieval uses the remote BGE-M3 model and the native
+0.75 cosine threshold. The initial and per-epoch test calls are disabled.
+After training the highest epoch-end incumbent validation score selects
+the checkpoint (earliest epoch wins a tie). Its single frozen 1,400-question
+test reports EM, F1 and failures. Fresh full runs go under
+`~/searchqa-original-runs/`. The run directory contains the resolved config,
+split fingerprints, checkpoint identity, per-request audits and
+`phase_token_usage.json` with separate LLM and embedding costs by phase.
