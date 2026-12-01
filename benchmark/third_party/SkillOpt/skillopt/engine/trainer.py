@@ -24,10 +24,13 @@ import sys
 import time
 from collections import defaultdict
 from difflib import unified_diff
+from pathlib import Path
 
 from skillopt.datasets.base import BatchSpec
 from skillopt.envs.base import EnvAdapter
 from skillopt.evaluation.gate import GateResult, evaluate_gate, select_gate_score
+from skillopt.evaluation.paired_screen import PairedDevHistory, screen_paired_candidate
+from skillopt.evaluation.paired_progress import observe_progress
 from skillopt.gradient.aggregate import merge_patches
 from skillopt.regularization import SkillEvoReg
 from skillopt.regularization.atoms import AtomicSegmenter
@@ -394,9 +397,8 @@ def _load_history(out_root: str) -> list[dict]:
 
 
 def _save_history(out_root: str, history: list[dict]) -> None:
-    path = os.path.join(out_root, "history.json")
-    with open(path, "w") as f:
-        json.dump(history, f, ensure_ascii=False, indent=2)
+    path = Path(out_root) / "history.json"
+    _write_json_atomic(path, history)
 
 
 def _save_skill(out_root: str, step: int, content: str) -> None:
@@ -440,10 +442,15 @@ def _load_runtime_state(out_root: str) -> dict | None:
         return None
 
 
+def _write_json_atomic(path: Path, value) -> None:
+    temp = path.with_suffix(".tmp")
+    with temp.open("w", encoding="utf-8") as stream:
+        json.dump(value, stream, ensure_ascii=False, indent=2)
+    temp.replace(path)
+
+
 def _save_runtime_state(out_root: str, state: dict) -> None:
-    path = os.path.join(out_root, "runtime_state.json")
-    with open(path, "w") as f:
-        json.dump(state, f, ensure_ascii=False, indent=2)
+    _write_json_atomic(Path(out_root) / "runtime_state.json", state)
 
 
 def _load_epoch_agent_evidence(out_root: str, first_step: int, last_step: int) -> tuple[list[dict], list[dict]]:
@@ -692,7 +699,15 @@ def _format_step_buffer(buffer: list[dict]) -> str:
         rejected = entry.get("rejected_edits", [])
         if rejected:
             score_before = entry.get("score_before", "?")
-            score_after = entry.get("score_after", "?")
+            if "score_after_interval" in entry:
+                bounds = entry["score_after_interval"]
+                score_after = (
+                    f"EM in [{bounds['lower']:.4f}, {bounds['upper']:.4f}] "
+                    f"after {bounds['evaluated_requests']}/{bounds['n_total']} answers; "
+                    f"rejection proven by {bounds['reason']}"
+                )
+            else:
+                score_after = entry.get("score_after", "?")
             parts.append(
                 f"  Rejected edits (score {score_before} → {score_after}):"
             )
@@ -1631,9 +1646,36 @@ class ReflACTTrainer:
         cfg["skill_update_mode"] = update_mode
         cfg["lr_control_mode"] = lr_control_mode
 
-        # Save config after deriving runtime values.
-        with open(os.path.join(out_root, "config.json"), "w") as f:
-            json.dump(_redact_cfg(cfg), f, indent=2, ensure_ascii=False)
+        screen_enabled = bool(cfg.get("selection_early_stop", False))
+        train_stop_enabled = bool(cfg.get("train_early_stop", False))
+        if train_stop_enabled and not screen_enabled:
+            raise ValueError("Training early stop requires paired dev screening")
+        if screen_enabled and not (
+            cfg.get("env") == "searchqa" and regularization is not None
+            and regularization_step_local_pipeline and not regularization.epoch_agents_enabled
+            and int(cfg.get("paired_selection_repeats", 0)) == 2
+            and cfg.get("use_gate", True) and cfg.get("gate_metric", "hard") == "hard"
+            and not cfg.get("use_semantic_density") and not cfg.get("use_skill_aware_reflection") and not cfg.get("use_meta_skill")
+            and not cfg.get("use_slow_update") and not cfg.get("epoch_end_eval_script")
+            and not cfg.get("eval_test")
+        ):
+            raise ValueError("Paired screening requires the fixed SearchQA step-local training protocol")
+        # Check before overwriting the original config of a resumed run.
+        config_path = Path(out_root) / "config.json"
+        if config_path.is_file():
+            prior = json.loads(config_path.read_text(encoding="utf-8"))
+            if prior.get("selection_early_stop") or screen_enabled:
+                identity_fields = (
+                    "selection_early_stop", "selection_early_stop_batch", "train_early_stop",
+                    "train_early_stop_rho", "train_early_stop_delta", "train_early_stop_k",
+                    "train_early_stop_min_steps", "train_early_stop_lambda", "num_epochs",
+                    "steps_per_epoch", "seed", "split_dir", "sel_env_num", "batch_size",
+                    "target_model", "optimizer_model", "regularization_embedding_model",
+                )
+                for key in identity_fields:
+                    if prior.get(key) != cfg.get(key):
+                        raise ValueError(f"Cannot resume a different early-stop protocol: {key}")
+        _write_json_atomic(config_path, _redact_cfg(cfg))
 
         train_pool_size = samples_per_epoch
 
@@ -1674,6 +1716,10 @@ class ReflACTTrainer:
         # ── Resume check ─────────────────────────────────────────────────
         history = _load_history(out_root)
         runtime_state = _load_runtime_state(out_root)
+        if screen_enabled and runtime_state and history:
+            if runtime_state["last_completed_step"] != history[-1]["step"]:
+                # Checkpoint and step digest are written before history, which commits the step.
+                runtime_state = None
         if runtime_state:
             last_step = int(runtime_state.get("last_completed_step", 0) or 0)
             current_skill_path = runtime_state.get("current_skill_path") or os.path.join(
@@ -1684,13 +1730,15 @@ class ReflACTTrainer:
             best_skill_path = runtime_state.get("best_skill_path") or os.path.join(
                 out_root, "best_skill.md",
             )
-            if os.path.exists(best_skill_path):
+            if screen_enabled:
+                best_skill = _load_skill(out_root, int(runtime_state["best_step"]))
+            elif os.path.exists(best_skill_path):
                 with open(best_skill_path) as f:
                     best_skill = f.read()
             else:
                 best_skill = current_skill
-            current_score = float(runtime_state.get("current_score", -1.0) or -1.0)
-            best_score = float(runtime_state.get("best_score", current_score) or current_score)
+            current_score = float(runtime_state.get("current_score", -1.0))
+            best_score = float(runtime_state.get("best_score", current_score))
             best_step = runtime_state.get("best_step", last_step)
             current_origin = str(
                 runtime_state.get("current_origin")
@@ -1711,14 +1759,18 @@ class ReflACTTrainer:
             best_score = best_rec["best_score"]
             best_step = best_rec["best_step"]
             best_skill_path = os.path.join(out_root, "best_skill.md")
-            if os.path.exists(best_skill_path):
+            if screen_enabled:
+                best_skill = _load_skill(out_root, int(best_step))
+            elif os.path.exists(best_skill_path):
                 with open(best_skill_path) as f:
                     best_skill = f.read()
             else:
                 best_skill = _load_skill(out_root, best_step)
             current_score = history[-1].get("current_score", best_score)
-            current_origin = f"step_{last_step:04d}"
-            best_origin = f"step_{int(best_step):04d}" if isinstance(best_step, int) else str(best_step)
+            current_origin = history[-1].get("current_origin") or f"step_{last_step:04d}"
+            best_origin = history[-1].get("best_origin") or (
+                f"step_{int(best_step):04d}" if isinstance(best_step, int) else str(best_step)
+            )
             resume_from = last_step + 1
             scheduler.load_state_dict({"current_step": last_step})
             print(
@@ -1900,6 +1952,56 @@ class ReflACTTrainer:
                 f"gate[{gate_metric}]={current_score:.4f}"
             )
 
+        difficulty = PairedDevHistory() if screen_enabled else None
+        progress = None
+        if screen_enabled:
+            baseline_file = Path(out_root) / "selection_eval_baseline/results.jsonl"
+            with baseline_file.open(encoding="utf-8") as stream:
+                difficulty.observe([json.loads(line) for line in stream if line.strip()])
+            for committed in history:
+                prior_screen = committed.get("paired_screen")
+                if prior_screen is not None:
+                    difficulty.add_counts(prior_screen["history_counts"])
+            if train_stop_enabled and history:
+                progress = history[-1]["train_early_stop"]
+
+        def commit_step():
+            nonlocal progress
+            step_rec.setdefault("current_origin", current_origin)
+            step_rec.setdefault("best_origin", best_origin)
+            if train_stop_enabled:
+                screen = step_rec.get("paired_screen") or {}
+                valid = screen.get("signal_valid", True)
+                valid = valid and all(row.get("agent_ok", True) for row in all_rollout_results)
+                # A failed service must not be interpreted as a valid empty/no-op step.
+                if audit_path.is_file():
+                    with audit_path.open("rb") as events:
+                        events.seek(audit_offset)
+                        for line in events:
+                            event = json.loads(line)
+                            if event.get("status") == "error" and not event.get("will_retry"):
+                                valid = False
+                progress = observe_progress(
+                    progress, step=global_step, planned_steps=total_steps,
+                    rho=float(cfg.get("train_early_stop_rho", 0.75)),
+                    z=screen.get("z") or 0.0, valid=valid,
+                    delta=float(cfg.get("train_early_stop_delta", 0.5)),
+                    k=int(cfg.get("train_early_stop_k", 3)),
+                    min_steps=int(cfg.get("train_early_stop_min_steps", 10)),
+                    lam=float(cfg.get("train_early_stop_lambda", 0.6)),
+                )
+                step_rec["train_early_stop"] = progress
+                print(f"    [Training stop] step={global_step} z={progress['z']} "
+                      f"cusum={progress['cusum']:.3f} flat={progress['flat_steps']} "
+                      f"eligible_from={progress['threshold_step']} stop={progress['stopped']}")
+            _save_skill(out_root, global_step, current_skill)
+            with open(os.path.join(out_root, "best_skill.md"), "w") as f:
+                f.write(best_skill)
+            _write_json_atomic(Path(step_dir) / "step_record.json", step_rec)
+            history.append(step_rec)
+            _save_history(out_root, history)
+            _persist_runtime_state(global_step)
+
         # ── Training loop ────────────────────────────────────────────────
         pending_regularization_feedback = None
         if (
@@ -1919,7 +2021,10 @@ class ReflACTTrainer:
             print(f"\n  [skip] all {total_steps} steps complete — jumping to evaluation")
 
         global_step = 0
+        audit_path = Path(os.environ.get("SKILLEVOREG_CHAT_AUDIT_PATH") or os.environ["SKILLOPT_API_EVENTS_PATH"])
         for epoch in range(1, num_epochs + 1):
+            if progress and progress["stopped"]:
+                break
             if dataloader is not None:
                 epoch_batches = dataloader.plan_train_epoch(
                     epoch=epoch,
@@ -2028,6 +2133,7 @@ class ReflACTTrainer:
                     continue
 
                 step_t0 = time.time()
+                audit_offset = audit_path.stat().st_size if train_stop_enabled and audit_path.is_file() else 0
                 step_dir = os.path.join(out_root, "steps", f"step_{global_step:04d}")
                 os.makedirs(step_dir, exist_ok=True)
 
@@ -2249,12 +2355,9 @@ class ReflACTTrainer:
                     step_rec["best_step"] = best_step
                     step_rec["skill_len"] = len(current_skill)
                     step_rec["wall_time_s"] = round(time.time() - step_t0, 1)
-                    history.append(step_rec)
-                    _save_history(out_root, history)
-                    _save_skill(out_root, global_step, current_skill)
-                    _persist_runtime_state(global_step)
-                    with open(os.path.join(step_dir, "step_record.json"), "w") as f:
-                        json.dump(step_rec, f, indent=2, ensure_ascii=False)
+                    commit_step()
+                    if progress and progress["stopped"]:
+                        break
                     print("    [skip] no usable patches — skill unchanged")
                     continue
 
@@ -2511,12 +2614,9 @@ class ReflACTTrainer:
                             pending_regularization_feedback = active_regularization_feedback
                     with open(os.path.join(step_dir, "candidate_skill.md"), "w") as f:
                         f.write(current_skill)
-                    history.append(step_rec)
-                    _save_history(out_root, history)
-                    _save_skill(out_root, global_step, current_skill)
-                    _persist_runtime_state(global_step)
-                    with open(os.path.join(step_dir, "step_record.json"), "w") as f:
-                        json.dump(step_rec, f, indent=2, ensure_ascii=False)
+                    commit_step()
+                    if progress and progress["stopped"]:
+                        break
                     print("    [no-op] zero effective edits; skipped Val and CCV")
                     continue
                 if (
@@ -2538,12 +2638,9 @@ class ReflACTTrainer:
                     step_rec["best_step"] = best_step
                     step_rec["skill_len"] = len(current_skill)
                     step_rec["wall_time_s"] = round(time.time() - step_t0, 1)
-                    history.append(step_rec)
-                    _save_history(out_root, history)
-                    _save_skill(out_root, global_step, current_skill)
-                    _persist_runtime_state(global_step)
-                    with open(os.path.join(step_dir, "step_record.json"), "w") as f:
-                        json.dump(step_rec, f, indent=2, ensure_ascii=False)
+                    commit_step()
+                    if progress and progress["stopped"]:
+                        break
                     print("    [skip] no usable rewrite generated — skill unchanged")
                     continue
                 print(
@@ -2649,7 +2746,26 @@ class ReflACTTrainer:
                 t_phase = time.time()
                 selection_trajectories: list[dict] = []
                 paired_current_gate_score = current_score
-                if paired_selection_repeats >= 2:
+                screen_info = None
+                if screen_enabled:
+                    panels = []
+                    for repeat in (1, 2):
+                        pair_seed = seed + global_step * 1009 + repeat
+                        items, _ = _build_eval_env(split="valid_seen", env_num=cfg["sel_env_num"], seed=pair_seed)
+                        panels.append((pair_seed, items))
+                    screened = screen_paired_candidate(
+                        adapter=adapter, panels=panels, incumbent=current_skill, candidate=candidate_skill,
+                        directory=Path(step_dir) / "selection_eval_paired", history=difficulty,
+                        regularizer=regularization, step=global_step,
+                        batch_size=int(cfg.get("selection_early_stop_batch", 4)),
+                    )
+                    screen_info = step_rec["paired_screen"] = screened["paired_screen"]
+                    step_rec["paired_selection"] = screened["paired_selection"]
+                    selection_trajectories = screened["candidate_rows"]
+                    incumbent_hard = paired_current_gate_score = screened["incumbent_hard"]
+                    incumbent_soft = screened["incumbent_soft"]
+                    cand_hard, cand_soft = screened["candidate_hard"], screened["candidate_soft"]
+                elif paired_selection_repeats >= 2:
                     candidate_repeat_scores: list[dict] = []
                     incumbent_repeat_scores: list[dict] = []
                     print(
@@ -2757,7 +2873,8 @@ class ReflACTTrainer:
                     step_rec["incumbent_selection_hard"] = incumbent_hard
                     step_rec["incumbent_selection_soft"] = incumbent_soft
 
-                cand_gate_score = select_gate_score(
+                censored = screen_info is not None and not screen_info["complete"]
+                cand_gate_score = None if censored else select_gate_score(
                     cand_hard, cand_soft, gate_metric, gate_mixed_weight,
                     skill_content=candidate_skill,
                     use_semantic_density=use_semantic_density,
@@ -2766,7 +2883,18 @@ class ReflACTTrainer:
                 )
                 regularization_telemetry = None
                 local_edit_feedback = None
-                if regularization is not None:
+                if censored:
+                    gate = GateResult(action="reject", current_skill=current_skill,
+                                      current_score=paired_current_gate_score, best_skill=best_skill,
+                                      best_score=best_score, best_step=best_step)
+                    # The upper bound proves rejection. Neither EM nor a precise
+                    # causal breakdown of rejection reasons was measured.
+                    step_rec["skillevoreg"] = {
+                        "decision": {"action": "regularization_reject", "accepted": False,
+                                     "reasons": [screen_info["reason"]], "score_is_bounded": True},
+                        "ccv": step_local_ccv.to_dict() if step_local_ccv is not None else None,
+                    }
+                elif regularization is not None:
                     gate, regularization_telemetry = regularization.evaluate(
                         old_skill=current_skill,
                         candidate_skill=candidate_skill,
@@ -2829,7 +2957,7 @@ class ReflACTTrainer:
                     )
                 step_rec["gate_metric"] = gate_metric
                 step_rec["candidate_gate_score"] = cand_gate_score
-                action_label = gate.action
+                action_label = "regularization_reject" if censored else gate.action
                 if regularization_telemetry is not None:
                     decision = regularization_telemetry["decision"]
                     action_label = decision["action"]
@@ -2954,7 +3082,9 @@ class ReflACTTrainer:
                         current_skill, all_raw_patches, step_rec, step_dir, cfg,
                     )
 
-                if gate_metric == "hard":
+                if censored:
+                    score_label = f"hard in [{screen_info['lower']:.4f}, {screen_info['upper']:.4f}]"
+                elif gate_metric == "hard":
                     score_label = f"hard={cand_hard:.4f}"
                 elif gate_metric == "soft":
                     score_label = f"soft={cand_soft:.4f}"
@@ -3023,7 +3153,12 @@ class ReflACTTrainer:
                         if isinstance(item, dict)
                     ]
                     buf_entry["score_before"] = current_score
-                    buf_entry["score_after"] = cand_gate_score
+                    if censored:
+                        buf_entry["score_after_interval"] = {
+                            key: screen_info[key] for key in ("lower", "upper", "evaluated_requests", "n_total", "reason")
+                        }
+                    else:
+                        buf_entry["score_after"] = cand_gate_score
                     buf_entry["rejected_edits"] = rejected_edits
 
                 step_buffer.append(buf_entry)
@@ -3063,14 +3198,7 @@ class ReflACTTrainer:
                 step_rec["skill_len"] = len(current_skill)
                 step_rec["wall_time_s"] = round(time.time() - step_t0, 1)
 
-                _save_skill(out_root, global_step, current_skill)
-                with open(os.path.join(out_root, "best_skill.md"), "w") as f:
-                    f.write(best_skill)
-                history.append(step_rec)
-                _save_history(out_root, history)
-                _persist_runtime_state(global_step)
-                with open(os.path.join(step_dir, "step_record.json"), "w") as f:
-                    json.dump(step_rec, f, indent=2, ensure_ascii=False)
+                commit_step()
 
                 timing = step_rec["timing"]
                 print(
@@ -3085,6 +3213,11 @@ class ReflACTTrainer:
                     f"evaluate={timing.get('evaluate_s',0)}s"
                 )
 
+                if progress and progress["stopped"]:
+                    break
+
+            if progress and progress["stopped"]:
+                break
             # ── EPOCH TRANSACTION: cumulative CCV then semantic feedback ──
             if (
                 regularization is not None and regularization.epoch_agents_enabled
@@ -3892,7 +4025,7 @@ class ReflACTTrainer:
         # ── Save best skill ──────────────────────────────────────────────
         with open(os.path.join(out_root, "best_skill.md"), "w") as f:
             f.write(best_skill)
-        _persist_runtime_state(global_step)
+        _persist_runtime_state(len(history))
         print(
             f"\n  [done] best skill from step {best_step}, "
             f"score={best_score:.4f}"
@@ -4189,6 +4322,17 @@ class ReflACTTrainer:
             "total_wall_time_s": round(total_wall, 1),
             "token_summary": token_summary,
         }
+        if screen_enabled:
+            screens = [record["paired_screen"] for record in history if "paired_screen" in record]
+            total = sum(rec["n_total"] for rec in screens)
+            evaluated = sum(rec["evaluated_requests"] for rec in screens)
+            summary["screening_summary"] = {
+                "n_candidates": len(screens), "pruned_candidates": sum(not rec["complete"] for rec in screens),
+                "evaluated_candidate_requests": evaluated, "omitted_candidate_requests": total - evaluated,
+                "incumbent_requests": total,
+            }
+        if progress is not None:
+            summary["train_early_stop"] = progress
         with open(os.path.join(out_root, "summary.json"), "w") as f:
             json.dump(summary, f, indent=2, ensure_ascii=False)
 

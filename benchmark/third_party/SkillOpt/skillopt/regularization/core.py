@@ -412,38 +412,13 @@ class SkillEvoReg:
             },
         }
 
-    def evaluate(
-        self,
-        *,
-        old_skill: str,
-        candidate_skill: str,
-        candidate_score: float,
-        current_score: float,
-        best_skill: str,
-        best_score: float,
-        best_step: int,
-        global_step: int,
-        seed: int,
-        out_dir: str,
-        trajectory_context: dict | None = None,
-        run_ccv: bool = True,
-    ):
-        old_report = self.measure(old_skill)
-        candidate_report = self.measure(candidate_skill)
+    def _validation_complexity(self, old_report, candidate_report, global_step):
+        """Shared frozen-text terms for the full gate and its upper bound."""
         growth = normalized_growth(
             old_report,
             candidate_report,
             free_growth_budget=self.complexity_free_growth,
         )
-        context = trajectory_context or {}
-        update_diagnostics = analyze_update_complexity(
-            old_report,
-            candidate_report,
-            edits=context.get("ranked_edits", []),
-        )
-
-        placeholder_free = not contains_placeholder(candidate_skill)
-        delta_iid = float(candidate_score) - float(current_score)
         lambda_complex = scheduled_complexity_lambda(
             step=global_step,
             total_steps=self.total_steps,
@@ -464,6 +439,44 @@ class SkillEvoReg:
             maximum=self.complexity_bonus_max,
             scheduler=self.complexity_bonus_scheduler,
         )
+        return growth, lambda_complex, relative_reduction, capped_reduction, complexity_bonus
+
+    def paired_screen_costs(self, incumbent: str, candidate: str, step: int) -> tuple[float, float]:
+        growth, weight, _, reduction, bonus = self._validation_complexity(
+            self.measure(incumbent), self.measure(candidate), step
+        )
+        return weight * growth["normalized_growth"], bonus * reduction
+
+    def evaluate(
+        self,
+        *,
+        old_skill: str,
+        candidate_skill: str,
+        candidate_score: float,
+        current_score: float,
+        best_skill: str,
+        best_score: float,
+        best_step: int,
+        global_step: int,
+        seed: int,
+        out_dir: str,
+        trajectory_context: dict | None = None,
+        run_ccv: bool = True,
+    ):
+        old_report = self.measure(old_skill)
+        candidate_report = self.measure(candidate_skill)
+        growth, lambda_complex, relative_reduction, capped_reduction, complexity_bonus = (
+            self._validation_complexity(old_report, candidate_report, global_step)
+        )
+        context = trajectory_context or {}
+        update_diagnostics = analyze_update_complexity(
+            old_report,
+            candidate_report,
+            edits=context.get("ranked_edits", []),
+        )
+
+        placeholder_free = not contains_placeholder(candidate_skill)
+        delta_iid = float(candidate_score) - float(current_score)
         pre_regularization_score = (
             delta_iid - lambda_complex * growth["normalized_growth"]
             + complexity_bonus * capped_reduction

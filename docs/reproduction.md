@@ -157,3 +157,57 @@ test reports EM, F1 and failures. Fresh full runs go under
 `~/searchqa-original-runs/`. The run directory contains the resolved config,
 split fingerprints, checkpoint identity, per-request audits and
 `phase_token_usage.json` with separate LLM and embedding costs by phase.
+
+### Fixed SearchQA early-stop variants
+
+The default `--full` protocol above is the unchanged 80-step comparator.
+In a separate checkout of the new revision, use the same environment, model
+limits, embedding model, 24 workers and fixed split:
+
+```bash
+.venv/bin/python -Bu scripts/run_searchqa_fixed.py --check --early-stop rho050
+.venv/bin/python -Bu scripts/run_searchqa_fixed.py --full --early-stop mild
+.venv/bin/python -Bu scripts/run_searchqa_fixed.py --full --early-stop rho075
+.venv/bin/python -Bu scripts/run_searchqa_fixed.py --full --early-stop rho050
+```
+
+Each command creates a distinct model- and time-stamped directory labeled with
+its mode. The check is one small training step with 12 dev questions and no
+test calls. Each full variant starts from the original initial skill and sees
+only observations made within that run. The 8-epoch/80-step regularization
+and dropout schedules remain in effect even if training stops early.
+
+For each proposed final edit, the incumbent answers the whole dev set twice.
+Historical per-ID EM, including the fresh incumbent answers, orders the
+candidate's panel from hardest to easiest (manifest order breaks ties).
+Both independent candidate repeats evaluate the same four IDs per block.
+The screen stops only when the candidate's optimistic EM would be below the
+incumbent, or the optimistic improvement minus complexity cost plus the
+simplification bonus would still be nonpositive. Potential winners complete
+both repeats. A pruned edit contributes only its observed answers to history;
+subsequent reflection receives its score bounds rather than an invented
+exact score. This preserves the decision on the recorded answers, but can
+change later proposals.
+
+Training stop uses one observation per step, with the two repeat EMs averaged
+per common question. The CUSUM drift is 0.5, patience is three zero-CUSUM
+steps, the minimum length is ten steps, and the reported EMA weight is 0.6.
+A transport failure invalidates that progress observation. On a full
+80-step run the earliest stops are step 40 (rho050) and step 60 (rho075).
+A confirmed mid-epoch stop adds its checkpoint to the completed epoch-end
+candidates; exact incumbent dev scores select the winner, with earlier ties
+preferred. Each full run tests that winner once. The existing
+`train_dev.llm.total_tokens` and `train_dev.embedding.total_tokens` fields in
+`phase_token_usage.json` retain their original meanings.
+
+For each screened step, `train/steps/step_NNNN/step_record.json` stores
+`paired_screen`, including its on-disk directory, counts, EM bounds and stop
+reason. The screen directory holds the frozen order, per-block bounds and
+repeat answer sheets. Root `summary.json` contains `screening_summary`
+(requests issued and omitted), the delivery checkpoint, and the realized
+training stop. To replay only completed steps of a separate original run
+against the archived answers and their recorded usage, run:
+
+```bash
+.venv/bin/python -B scripts/replay_searchqa_early_stop.py /absolute/path/to/original_run
+```

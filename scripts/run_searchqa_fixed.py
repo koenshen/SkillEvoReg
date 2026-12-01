@@ -49,7 +49,7 @@ def checked_splits(base):
     return result
 
 
-def build_config(split_dir, train_dir, smoke):
+def build_config(split_dir, train_dir, smoke, early_stop=None):
     model = required("OPENAI_COMPATIBLE_MODEL")
     workers = int(required("SKILLOPT_WORKERS"))
     limits = {role: int(required(env)) for role, env in LIMITS.items()}
@@ -65,18 +65,35 @@ def build_config(split_dir, train_dir, smoke):
                                     embedding_model=required("EMBEDDING_MODEL"))
     # Per-step paired selection stays enabled. The optional reporting hook executes test every epoch.
     config["evaluation"].update(epoch_end_eval_script="", eval_test=False)
+    if early_stop is not None:
+        if early_stop not in {"mild", "rho050", "rho075"}:
+            raise ValueError(f"Unknown early-stop mode {early_stop}")
+        config["evaluation"].update(
+            selection_early_stop=True, selection_early_stop_batch=4,
+            train_early_stop=early_stop != "mild",
+            train_early_stop_rho=0.5 if early_stop == "rho050" else 0.75,
+            train_early_stop_delta=0.5, train_early_stop_k=3,
+            train_early_stop_min_steps=10, train_early_stop_lambda=0.6,
+        )
     if smoke:
         config["train"].update(num_epochs=1, steps_per_epoch=1, batch_size=4)
-        config["evaluation"]["sel_env_num"] = 4
+        config["evaluation"]["sel_env_num"] = 12 if early_stop else 4
     return config
 
 
-def select_delivery(stats, epochs, steps_per_epoch, train_dir):
-    if ([row["epoch"] for row in stats] != list(range(1, epochs + 1))
-            or any(row["steps"] != list(range((row["epoch"] - 1) * steps_per_epoch + 1,
-                                               row["epoch"] * steps_per_epoch + 1))
-                   or not math.isfinite(row["current_score_at_epoch_end"]) for row in stats)):
+def select_delivery(stats, epochs, steps_per_epoch, train_dir, *, stop_step=None):
+    planned = epochs * steps_per_epoch
+    if stop_step is not None and (type(stop_step) is not int or not 1 <= stop_step < planned):
+        raise RuntimeError("Invalid training stop step")
+    last = planned if stop_step is None else stop_step
+    expected_epochs = math.ceil(last / steps_per_epoch)
+    if [row["epoch"] for row in stats] != list(range(1, expected_epochs + 1)):
         raise RuntimeError("Missing or incomplete epoch validation records")
+    for row in stats:
+        start = (row["epoch"] - 1) * steps_per_epoch + 1
+        end = min(row["epoch"] * steps_per_epoch, last)
+        if row["steps"] != list(range(start, end + 1)) or not math.isfinite(row["current_score_at_epoch_end"]):
+            raise RuntimeError("Missing or incomplete epoch validation records")
     winner = max(stats, key=lambda row: row["current_score_at_epoch_end"])
     step = winner["steps"][-1]
     path = train_dir / "skills" / f"skill_v{step:04d}.md"
@@ -138,6 +155,8 @@ def main():
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument("--check", action="store_true", help="One small train/dev step and service checks; no test")
     group.add_argument("--full", action="store_true", help="80 training steps and one final frozen test")
+    parser.add_argument("--early-stop", choices=("mild", "rho050", "rho075"),
+                        help="Screen paired dev in blocks of four IDs; rho modes also enable adaptive training stop.")
     parser.add_argument("--split-dir", type=Path, default=DEFAULT_SPLIT)
     parser.add_argument("--output-root", type=Path, help="Parent for fresh model- and time-stamped run directories")
     args = parser.parse_args()
@@ -147,11 +166,13 @@ def main():
     split_dir = args.split_dir.resolve()
     splits = checked_splits(split_dir)
     mode = "check" if args.check else "original"
+    if args.early_stop:
+        mode = f"check_{args.early_stop}" if args.check else args.early_stop
     slug = re.sub(r"[^A-Za-z0-9_.-]+", "-", required("OPENAI_COMPATIBLE_MODEL"))
     parent = args.output_root or Path.home() / ("searchqa-verification-runs" if args.check else "searchqa-original-runs")
     out = parent.resolve() / f"skillevoreg_{slug}_{datetime.now():%Y%m%d_%H%M%S_%f}_{mode}"
     train_dir = out / "train"
-    config = build_config(split_dir, train_dir, args.check)
+    config = build_config(split_dir, train_dir, args.check, early_stop=args.early_stop)
     env = dict(os.environ, PYTHONPATH=os.pathsep.join(map(str, [HOST, ROOT])),
                SKILLEVOREG_OPENAI_COMPATIBLE="1", PYTHONDONTWRITEBYTECODE="1")
     out.mkdir(parents=True, exist_ok=False)
@@ -180,11 +201,26 @@ def main():
     run_phase([DRIVER, "train", "--config", cfg], env, out, "train_dev")
     phases["train_dev"] = read_audit(out, "train_dev", config)
     train = json.loads((train_dir / "summary.json").read_text())
+    plan = config["train"]["num_epochs"] * config["train"]["steps_per_epoch"]
+    stop = train.get("train_early_stop") or {}
+    stop_step = None
+    if stop.get("stopped"):
+        stop_step = stop["step"]
+        if (not config["evaluation"].get("train_early_stop")
+                or stop.get("planned_steps") != plan or stop_step != train["total_steps"]
+                or stop_step < max(config["evaluation"]["train_early_stop_min_steps"],
+                                   math.ceil(config["evaluation"]["train_early_stop_rho"] * plan))):
+            raise RuntimeError("Unexpected stop in native training summary")
+    elif train["total_steps"] != plan:
+        raise RuntimeError("Training ended without a confirmed early stop")
     delivery = select_delivery(train["epoch_stats"], config["train"]["num_epochs"],
-                               config["train"]["steps_per_epoch"], train_dir)
+                               config["train"]["steps_per_epoch"], train_dir, stop_step=stop_step)
     save(out / "delivery.json", delivery)
     save(out / "phase_token_usage.json", phases)
     report = {"mode": mode, "steps": train["total_steps"], "delivery": delivery}
+    if args.early_stop:
+        report.update(planned_steps=plan, early_stop_mode=args.early_stop, train_early_stop=stop,
+                      screening_summary=train["screening_summary"])
     if args.full:
         test_dir = out / "test"
         run_phase([DRIVER, "eval", "--config", cfg, "--split", "valid_unseen",
