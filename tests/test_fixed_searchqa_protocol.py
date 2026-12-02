@@ -100,11 +100,65 @@ class SearchQAProtocolTest(unittest.TestCase):
         audit = {"llm": {"truncated": 0, "missing_usage": 0, "errors": 0},
                  "embedding": {"calls": 1, "missing_usage": 0, "errors": 0},
                  "successful_calls_by_role": {"optimizer": 1, "target": 1}}
+        existing = set((self.root / "outputs").glob("*"))
         with patch.object(sys, "argv", args), patch.object(run.subprocess, "check_output", return_value="abc123"), \
                 patch.object(run, "run_phase", side_effect=self.fake_phase), \
                 patch.object(run, "read_audit", return_value=audit):
             run.main()
-        return next((self.root / "outputs").iterdir())
+        out, = set((self.root / "outputs").iterdir()) - existing
+        return out
+
+    def prepare_new_qa(self, benchmark):
+        source = Path(__file__).resolve().parents[1]
+        config = Path(f"configs/skillopt/{benchmark}/skillevoreg.yaml")
+        (self.root / config).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source / config, self.root / config)
+        hashes = {}
+        for split, size in (("train", 1600), ("val", 200), ("test", 1000)):
+            rows = [{"id": f"{benchmark}-{split}-{i}"} for i in range(size)]
+            data = json.dumps(rows).encode()
+            (self.data / split / "items.json").write_bytes(data)
+            hashes[split] = hashlib.sha256(data).hexdigest()
+        run.save(self.root / f"data/manifests/{benchmark}_fixed.json", hashes)
+
+    def test_new_qa_benchmarks_preserve_native_modes_and_delivery(self):
+        for benchmark in ("triviaqa", "hotpotqa"):
+            self.prepare_new_qa(benchmark)
+            for mode, stop in ((None, None), ("mild", None), ("rho075", 240), ("rho050", 160)):
+                with self.subTest(benchmark=benchmark, mode=mode):
+                    self.phases.clear()
+                    self.stop_at = stop
+                    flags = ["--benchmark", benchmark, "--full"]
+                    if mode:
+                        flags.extend(["--early-stop", mode])
+                    out = self.launch(*flags)
+                    manifest = json.loads((out / "manifest.json").read_text())
+                    cfg = yaml.safe_load((out / "effective_config.yaml").read_text())
+                    result = json.loads((out / "summary.json").read_text())
+                    self.assertEqual(manifest["benchmark"], benchmark)
+                    self.assertEqual((cfg["env"]["name"], cfg["train"]["train_size"]), ("searchqa", 1600))
+                    self.assertIn(f"/{benchmark}/skills/", cfg["env"]["skill_init"])
+                    self.assertTrue(cfg["regularization"]["ccv_preserve_visible_context"])
+                    self.assertEqual(cfg["evaluation"]["paired_selection_repeats"], 2)
+                    self.assertEqual(bool(cfg["evaluation"].get("selection_early_stop")), bool(mode))
+                    self.assertEqual(bool(cfg["evaluation"].get("train_early_stop")), stop is not None)
+                    self.assertEqual(result["steps"], stop or 320)
+                    self.assertEqual(result["delivery"]["step"], 80)
+                    self.assertEqual(result["test"], {"n_items": 1000, "em": 0.8, "f1": 0.9, "failed": 0})
+                    self.assertEqual(self.phases, ["train_dev", "test"])
+
+    def test_new_qa_check_and_mismatched_benchmark(self):
+        self.prepare_new_qa("hotpotqa")
+        self.prepare_new_qa("triviaqa")
+        # Counts match on both benchmarks. Only the published file digest distinguishes them.
+        with self.assertRaisesRegex(ValueError, "HotpotQA train differs"):
+            self.launch("--check", "--benchmark", "hotpotqa")
+        self.assertEqual(self.phases, [])
+        out = self.launch("--check", "--benchmark", "triviaqa")
+        self.assertEqual(self.phases, ["train_dev"])
+        result = json.loads((out / "summary.json").read_text())
+        self.assertEqual(result["steps"], 1)
+        self.assertNotIn("test", result)
 
     def test_full_runs_test_once_on_earliest_best_epoch(self):
         out = self.launch("--full")

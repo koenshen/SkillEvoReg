@@ -1,0 +1,13 @@
+_base_: ../searchqa/skillevoreg.yaml
+model:
+  azure_openai_endpoint: ''  # Supplied by the launch environment.
+train:
+  train_size: 1600
+  steps_per_epoch: 40
+regularization:
+  ccv_preserve_visible_context: true
+env:
+  name: searchqa
+  skill_init: benchmark/third_party/SkillOpt/skillopt/envs/triviaqa/skills/initial.md
+  split_dir: /mnt/sdd3/xuancheng/code/github/SkillOpt/data/triviaqa_split
+  out_root: benchmark/outputs/skillopt/triviaqa/skillevoreg/train

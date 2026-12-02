@@ -26,7 +26,9 @@ from typing import Annotated, Any, TypedDict
 
 import anyio
 
+from skillopt.envs.searchqa.rollout import _MAX_CONTEXT_CHARS, _truncate_context
 from skillopt.envs.searchqa.ccv import (
+    CCV_DOC_SEPARATOR,
     _compact_result,
     _compact_source,
     _is_transport_failure,
@@ -220,6 +222,39 @@ class SearchQAProbe:
 
     def materialize(self, source, generation, *, step, index, proposal):
         return _materialize_attack(source, generation, step=step, index=index)
+
+
+class InsertionDoesNotFit(ValueError):
+    """The proposed passage would change or disappear from the visible context."""
+
+
+class VisibleContextProbe(SearchQAProbe):
+    """Fit training insertions to the same evidence window used in ordinary QA."""
+
+    worker_prompt = ATTACK_WORKER_SYSTEM_PROMPT + (
+        "\nThe training source specifies max_inserted_text_chars. Keep the complete "
+        "passage within that many characters so the solver sees all original evidence too."
+    )
+
+    @staticmethod
+    def compact_source(item):
+        source = _compact_source(item)
+        room = _MAX_CONTEXT_CHARS - len(item["context"]) - len(CCV_DOC_SEPARATOR)
+        source["max_inserted_text_chars"] = max(0, min(1600, room))
+        if room < 40:
+            source["no_attack_reason"] = "insufficient_visible_context"
+        return source
+
+    def prepare_proposal(self, source, proposal):
+        position = str(proposal.get("insert_position", "")).strip().lower()
+        inserted = str(proposal.get("inserted_text", "")).strip()
+        if inserted and position in {"prefix", "suffix"}:
+            context = source["context"]
+            parts = (inserted, context) if position == "prefix" else (context, inserted)
+            augmented = CCV_DOC_SEPARATOR.join(parts)
+            if _truncate_context(augmented) != augmented:
+                raise InsertionDoesNotFit("The solver would truncate this source or its insertion")
+        return proposal
 
 
 _SEARCHQA_PROBE = SearchQAProbe()
@@ -2032,6 +2067,11 @@ async def _run_parallel_attack_worker_harbor(
             pair = await anyio.to_thread.run_sync(runtime.run_pair, attack_id)
         if pair.get("status") == "running":
             raise TimeoutError("paired evaluation exceeded CCV worker timeout")
+    except InsertionDoesNotFit as exc:
+        runtime.records.append({
+            "source_id": source_id, "status": "insertion_exceeds_visible_context",
+            "reason": str(exc),
+        })
     except Exception as exc:
         error = f"{type(exc).__name__}: {exc}"
     pair_errors = await anyio.to_thread.run_sync(runtime.finish_pairs)
@@ -2249,6 +2289,8 @@ async def _run_parallel_agentic_ccv(
         source_size=source_size,
         trajectory_context=trajectory_context,
     )
+    excluded = {s["id"]: s["no_attack_reason"] for s in source_summaries if "no_attack_reason" in s}
+    source_summaries = [s for s in source_summaries if s["id"] not in excluded]
     if not source_summaries:
         return {
             "status": "no_attack", "generated_attacks": 0,
@@ -2258,8 +2300,8 @@ async def _run_parallel_agentic_ccv(
             "transport_failures": 0, "inconclusive_failures": 0,
             "qualified_sources": 0, "source_qualification_failures": 0,
             "early_stopped": False, "attack_records": [],
-            "usage": {"orchestration": orchestration},
-            "error": "No verifier-passed current-step source was available",
+            "usage": {"orchestration": orchestration, **({"excluded_sources": excluded} if excluded else {})},
+            "error": "" if excluded else "No verifier-passed current-step source was available",
         }
     allowed_source_ids = {str(row["id"]) for row in source_summaries}
     history = _compact_history(

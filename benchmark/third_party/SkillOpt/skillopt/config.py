@@ -199,6 +199,7 @@ _FLATTEN_MAP: dict[str, str] = {
     "regularization.ccv_required": "regularization_ccv_required",
     "regularization.ccv_provider": "regularization_ccv_provider",
     "regularization.ccv_source_split": "regularization_ccv_source_split",
+    "regularization.ccv_preserve_visible_context": "regularization_ccv_preserve_visible_context",
     "regularization.ccv_source_size": "regularization_ccv_source_size",
     "regularization.ccv_source_size_min": "regularization_ccv_source_size_min",
     "regularization.ccv_scheduler": "regularization_ccv_scheduler",

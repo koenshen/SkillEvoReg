@@ -103,7 +103,12 @@ class SearchQAAdapter(EnvAdapter):
             "openai_chat": "openai_chat_parallel",
         }.get(provider)
         if orchestration:
-            from skillopt.envs.searchqa.agentic_ccv import run_agentic_searchqa_ccv
+            from skillopt.envs.searchqa.agentic_ccv import VisibleContextProbe, run_agentic_searchqa_ccv
+
+            if getattr(self, "_cfg", {}).get("regularization_ccv_preserve_visible_context", False):
+                if provider != "openai_chat":
+                    raise ValueError("Fixed QA visibility checks require the configured direct Chat provider")
+                kwargs["probe"] = VisibleContextProbe()
 
             return run_agentic_searchqa_ccv(self, orchestration=orchestration, **kwargs)
         if provider != "legacy":

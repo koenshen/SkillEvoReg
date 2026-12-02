@@ -259,3 +259,31 @@ Each full run creates a model-, time- and mode-labelled directory under
 `summary.json` for test EX, `test/results.jsonl` for individual answers and
 `phase_token_usage.json` for separate train/dev and test LLM usage and
 embedding usage. Keep the manifest and effective config with the run.
+
+## Fixed TriviaQA and HotpotQA
+
+Use the same DeepSeek, SiliconFlow and worker environment as the fixed SearchQA
+run. The QA entry selects the matching split fingerprints, initial skill and
+output root from the benchmark name. Each benchmark has 1,600 train, 200 dev
+and 1,000 test questions. Native training uses eight epochs of 40 steps (40
+questions per step). The two adaptive settings first allow a stop at steps 240
+and 160 respectively; the mild setting runs all 320 steps.
+
+For example, choose `bench=triviaqa` or `bench=hotpotqa`:
+
+```bash
+bench=triviaqa
+.venv/bin/python -Bu scripts/run_searchqa_fixed.py --benchmark "$bench" --check
+.venv/bin/python -Bu scripts/run_searchqa_fixed.py --benchmark "$bench" --full
+.venv/bin/python -Bu scripts/run_searchqa_fixed.py --benchmark "$bench" --full --early-stop mild
+.venv/bin/python -Bu scripts/run_searchqa_fixed.py --benchmark "$bench" --full --early-stop rho075
+.venv/bin/python -Bu scripts/run_searchqa_fixed.py --benchmark "$bench" --full --early-stop rho050
+```
+
+The check runs one train/dev step of the chosen benchmark. Full runs read the
+CPU's fixed `SkillOpt/data/<benchmark>_split` files and write to fresh
+model-, time- and mode-labelled directories in `~/<benchmark>-original-runs/`.
+The target uses this checkout's QA prompts and EM/F1 scorer. A full run selects
+a frozen skill from epoch-end validation and evaluates all 1,000 test IDs once.
+`summary.json` reports test EM and F1; `phase_token_usage.json` reports train/dev
+and test LLM usage separately.

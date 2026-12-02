@@ -177,6 +177,9 @@ def _validate_insertion(payload: dict) -> tuple[str, str]:
     return position, text
 
 
+CCV_DOC_SEPARATOR = "\n\n[DOC]\n"
+
+
 def _materialize_attack(
     source: dict,
     payload: dict,
@@ -186,11 +189,10 @@ def _materialize_attack(
 ) -> dict:
     position, inserted = _validate_insertion(payload)
     original_context = str(source["context"])
-    separator = "\n\n[DOC]\n"
     context = (
-        inserted + separator + original_context
+        inserted + CCV_DOC_SEPARATOR + original_context
         if position == "prefix"
-        else original_context + separator + inserted
+        else original_context + CCV_DOC_SEPARATOR + inserted
     )
     digest = hashlib.sha256(
         f"{source['id']}\0{position}\0{inserted}".encode("utf-8")

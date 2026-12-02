@@ -1,4 +1,4 @@
-"""Run the native regularized SearchQA pipeline with Chat CCV and hosted embeddings."""
+"""Run fixed-split SkillEvoReg with Chat CCV and hosted embeddings."""
 import argparse
 from datetime import datetime
 import hashlib
@@ -16,6 +16,13 @@ ROOT = Path(__file__).resolve().parents[1]
 HOST = ROOT / "benchmark/third_party/SkillOpt"
 DRIVER = ROOT / "benchmark/scripts/run_skillopt.py"
 DEFAULT_SPLIT = Path("/mnt/sdd3/xuancheng/code/github/SkillOpt/data/searchqa_split")
+QA_BENCHMARKS = ("searchqa", "triviaqa", "hotpotqa")
+SPLIT_COUNTS = {
+    "searchqa": (400, 200, 1400),
+    "triviaqa": (1600, 200, 1000),
+    "hotpotqa": (1600, 200, 1000),
+    "bird": (834, 200, 500),
+}
 BIRD_SPLIT = Path("/mnt/sdd3/xuancheng/code/github/SkillOpt/data/bird_split")
 BIRD_DATABASES = Path("/mnt/sdd3/xuancheng/code/github/bird-text-to-sql-260820/data_dev/dev_databases")
 sys.path.insert(0, str(HOST))
@@ -37,37 +44,30 @@ def required(name):
     return value
 
 
-def checked_splits(base):
-    result = {}
-    for split, count in (("train", 400), ("val", 200), ("test", 1400)):
-        manifest = ROOT / "data/manifests" / (
-            f"benchmark__third_party__SkillOpt__data__searchqa_split__{split}__items.json")
-        reference = json.loads(manifest.read_text())
-        path = base / split / "items.json"
-        data = path.read_bytes()
-        ids = [str(row["id"]) for row in json.loads(data)]
-        digest = hashlib.sha256(data).hexdigest()
-        if (len(ids) != count or ids != reference["task_ids"]
-                or digest != reference["source_sha256"]):
-            raise ValueError(f"SearchQA {split} differs from the released fixed split: {path}")
-        result[split] = {"count": count, "sha256": digest, "path": str(path)}
-    return result
-
-
-def checked_bird_splits(base, db_root):
-    # The SHA-256 of the full file pins question order, prompt, evidence and gold SQL.
-    reference = json.loads((ROOT / "data/manifests/bird_fixed.json").read_text())
+def checked_splits(base, benchmark="searchqa", db_root=None):
+    manifest_dir = ROOT / "data/manifests"
+    # Each release fingerprint covers every byte, including row order and gold answers.
+    if benchmark != "searchqa":
+        hashes = json.loads((manifest_dir / f"{benchmark}_fixed.json").read_text())
     result = {}
     db_ids = set()
-    for split, count in (("train", 834), ("val", 200), ("test", 500)):
+    for split, count in zip(("train", "val", "test"), SPLIT_COUNTS[benchmark]):
         path = base / split / "items.json"
         data = path.read_bytes()
         digest = hashlib.sha256(data).hexdigest()
         rows = json.loads(data)
-        if (digest != reference[split] or len(rows) != count
-                or len({str(row["id"]) for row in rows}) != count):
-            raise ValueError(f"BIRD {split} differs from the fixed split: {path}")
-        db_ids.update(row["db_id"] for row in rows)
+        ids = [str(row["id"]) for row in rows]
+        if benchmark == "searchqa":
+            manifest = manifest_dir / f"benchmark__third_party__SkillOpt__data__searchqa_split__{split}__items.json"
+            reference = json.loads(manifest.read_text())
+            matches = digest == reference["source_sha256"] and ids == reference["task_ids"]
+        else:
+            matches = digest == hashes[split]
+        if not matches or len(ids) != count or len(set(ids)) != count:
+            name = {"searchqa": "SearchQA", "hotpotqa": "HotpotQA", "triviaqa": "TriviaQA", "bird": "BIRD"}[benchmark]
+            raise ValueError(f"{name} {split} differs from the fixed split: {path}")
+        if benchmark == "bird":
+            db_ids.update(row["db_id"] for row in rows)
         result[split] = {"count": count, "sha256": digest, "path": str(path)}
     for db_id in sorted(db_ids):
         path = db_root / db_id / f"{db_id}.sqlite"
@@ -75,6 +75,10 @@ def checked_bird_splits(base, db_root):
             if database.read(16) != b"SQLite format 3\x00":
                 raise ValueError(f"Invalid SQLite database: {path}")
     return result
+
+
+def checked_bird_splits(base, db_root):
+    return checked_splits(base, "bird", db_root)
 
 
 def build_config(split_dir, train_dir, smoke, early_stop=None, *, benchmark="searchqa", db_root=None):
@@ -182,13 +186,16 @@ def read_audit(out, phase, config):
 
 def main(benchmark="searchqa"):
     bird = benchmark == "bird"
-    parser = argparse.ArgumentParser(description=f"Run the fixed {benchmark} benchmark with SkillEvoReg.")
+    parser = argparse.ArgumentParser(description="Run fixed BIRD with SkillEvoReg." if bird
+                                     else "Run a fixed QA benchmark with SkillEvoReg.")
+    if not bird:
+        parser.add_argument("--benchmark", choices=QA_BENCHMARKS, default=benchmark)
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument("--check", action="store_true", help="One small train/dev step; no test inference")
     group.add_argument("--full", action="store_true", help="Full training budget and one final frozen test")
     parser.add_argument("--early-stop", choices=("mild", "rho050", "rho075"),
                         help="Screen paired dev in blocks of four IDs; rho modes also enable adaptive training stop.")
-    parser.add_argument("--split-dir", type=Path, default=BIRD_SPLIT if bird else DEFAULT_SPLIT)
+    parser.add_argument("--split-dir", type=Path, help="Directory containing the fixed train/val/test splits")
     if bird:
         parser.add_argument("--db-root", type=Path, default=BIRD_DATABASES,
                             help="Read-only BIRD databases under <db_id>/<db_id>.sqlite")
@@ -197,9 +204,12 @@ def main(benchmark="searchqa"):
     for name in ("OPENAI_COMPATIBLE_API_KEY", "OPENAI_COMPATIBLE_BASE_URL",
                  "EMBEDDING_API_KEY", "EMBEDDING_BASE_URL"):
         required(name)
-    split_dir = args.split_dir.resolve()
+    if not bird:
+        benchmark = args.benchmark
+    default_split = BIRD_SPLIT if bird else DEFAULT_SPLIT.parent / f"{benchmark}_split"
+    split_dir = (args.split_dir or default_split).resolve()
     db_root = args.db_root.resolve() if bird else None
-    splits = checked_bird_splits(split_dir, db_root) if bird else checked_splits(split_dir)
+    splits = checked_splits(split_dir, benchmark, db_root)
     mode = "check" if args.check else "original"
     if args.early_stop:
         mode = f"check_{args.early_stop}" if args.check else args.early_stop
@@ -220,12 +230,14 @@ def main(benchmark="searchqa"):
     manifest = {"commit": revision, "mode": mode, "splits": splits,
                 "model": config["model"]["target"], "embedding_model": config["regularization"]["embedding_model"],
                 "chat_url": env["OPENAI_COMPATIBLE_BASE_URL"], "embedding_url": env["EMBEDDING_BASE_URL"]}
+    if benchmark != "searchqa":
+        manifest["benchmark"] = benchmark
     if bird:
-        manifest.update(benchmark=benchmark, db_root=str(db_root))
+        manifest["db_root"] = str(db_root)
     save(out / "manifest.json", manifest)
 
     phases = {}
-    if args.check and not bird:
+    if args.check and benchmark == "searchqa":
         # These checks never consume a test prediction. Use the same provider as the native trainer.
         run_phase([ROOT / "scripts/check_searchqa_ccv.py", "--config", cfg,
                    "--out-root", out / "ccv_check"], env, out, "ccv_check")
