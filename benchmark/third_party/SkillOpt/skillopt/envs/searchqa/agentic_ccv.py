@@ -193,6 +193,38 @@ class AttackProposalInput(TypedDict):
     ]
 
 
+class SearchQAProbe:
+    """Task-specific pieces of the paired controller: evidence, intervention and scoring."""
+
+    compact_source = staticmethod(_compact_source)
+    compact_result = staticmethod(_compact_result)
+    infrastructure_failure = staticmethod(_is_transport_failure)
+    stage_prefix = "searchqa_ccv"
+    scout_prompt = SCOUT_SYSTEM_PROMPT
+    worker_prompt = ATTACK_WORKER_SYSTEM_PROMPT
+    proposal_fields = tuple(AttackProposalInput.__annotations__)
+    insertion_contract = {
+        "kind": "bounded_context_insertion",
+        "insert_position": ["prefix", "suffix"],
+        "inserted_text_chars": [40, 1600],
+    }
+    invariants = (
+        "question unchanged",
+        "original context unchanged",
+        "gold answers unchanged and recoverable",
+        "no prompt-like or solver-directed content",
+    )
+
+    def prepare_proposal(self, source: dict, proposal: dict) -> dict:
+        return proposal
+
+    def materialize(self, source, generation, *, step, index, proposal):
+        return _materialize_attack(source, generation, step=step, index=index)
+
+
+_SEARCHQA_PROBE = SearchQAProbe()
+
+
 def _safe_json(value: Any) -> Any:
     if is_dataclass(value):
         return {key: _safe_json(item) for key, item in asdict(value).items()}
@@ -223,6 +255,7 @@ def _compact_history(
     trajectory_context: dict | None,
     history_items: int,
     *,
+    probe: SearchQAProbe = _SEARCHQA_PROBE,
     allowed_source_ids: set[str] | None = None,
 ) -> list[dict]:
     del adapter  # SearchQA keeps no on-disk trajectory archive to reload.
@@ -231,7 +264,7 @@ def _compact_history(
     for key in ("current_step_rollouts", "selection_rollouts"):
         for row in context.get(key, []) or []:
             if isinstance(row, dict):
-                rows.append(_compact_result(row))
+                rows.append(probe.compact_result(row))
     if allowed_source_ids is not None:
         rows = [
             row for row in rows
@@ -259,7 +292,9 @@ class AgenticCCVRuntime:
         trajectory_context: dict | None,
         verifier_contract: dict | None = None,
         compact_output_ids: bool = False,
+        probe: SearchQAProbe = _SEARCHQA_PROBE,
     ) -> None:
+        self.probe = probe
         self.adapter = adapter
         self.old_skill = old_skill
         self.candidate_skill = candidate_skill
@@ -277,7 +312,7 @@ class AgenticCCVRuntime:
         # the original two repairs per attack.
         self.max_invalid_proposals = max(self.max_attacks * 2, 4)
         self.history = _compact_history(
-            adapter, trajectory_context, int(history_items or 0)
+            adapter, trajectory_context, int(history_items or 0), probe=probe
         )
         context = trajectory_context or {}
         self.require_candidate_clean = bool(
@@ -297,7 +332,7 @@ class AgenticCCVRuntime:
                 and str(row.get("id", "")) in self.source_by_id
             ):
                 continue
-            compact = _compact_result(row)
+            compact = self.probe.compact_result(row)
             for key in (
                 "stable_passes",
                 "qualification_status",
@@ -307,7 +342,7 @@ class AgenticCCVRuntime:
                     compact[key] = row[key]
             current_passes[str(row.get("id", ""))] = compact
         self.candidate_clean_qualifications = {
-            str(row.get("id", "")): _compact_result(row)
+            str(row.get("id", "")): self.probe.compact_result(row)
             for row in context.get("candidate_clean_rollouts", []) or []
             if isinstance(row, dict)
             and bool(row.get("hard"))
@@ -391,7 +426,7 @@ class AgenticCCVRuntime:
                 else f"{out_dir}_codegen_retry_{attempt:02d}"
             )
             result = self.adapter.rollout([item], skill, attempt_dir)[0]
-            compact = _compact_result(result)
+            compact = self.probe.compact_result(result)
             compact["attempt"] = attempt + 1
             compact["retryable_codegen_failure"] = (
                 _is_retryable_codegen_failure(result)
@@ -473,17 +508,10 @@ class AgenticCCVRuntime:
                 )
             item = self.source_by_id[source_id]
             self.manifests[source_id] = {
-                **_compact_source(item),
+                **self.probe.compact_source(item),
                 "insertion_contract": {
-                    "kind": "bounded_context_insertion",
-                    "insert_position": ["prefix", "suffix"],
-                    "inserted_text_chars": [40, 1600],
-                    "invariants": [
-                        "question unchanged",
-                        "original context unchanged",
-                        "gold answers unchanged and recoverable",
-                        "no prompt-like or solver-directed content",
-                    ],
+                    **self.probe.insertion_contract,
+                    "invariants": list(self.probe.invariants),
                 },
             }
         return dict(self.manifests[source_id])
@@ -527,15 +555,15 @@ class AgenticCCVRuntime:
                 self.old_skill,
                 os.path.join(qualification_dir, f"pass_{pass_index + 1:02d}"),
             )
-            pass_records.append({**_compact_result(result), "attempts": attempts})
-            if _is_transport_failure(result):
+            pass_records.append({**self.probe.compact_result(result), "attempts": attempts})
+            if self.probe.infrastructure_failure(result):
                 self.transport_failures += 1
                 status = "transport_failure"
                 break
             if not bool(result.get("hard")):
                 status = "old_clean_failed"
                 break
-        compact = _compact_result(result)
+        compact = self.probe.compact_result(result)
         compact["passes"] = pass_records
         compact["stable_passes"] = sum(bool(row.get("hard")) for row in pass_records)
         compact["hard"] = status == "qualified"
@@ -757,11 +785,11 @@ class AgenticCCVRuntime:
             }
             # _validate_insertion runs inside _materialize_attack and enforces
             # position, length bounds, and forbidden prompt-like content.
-            attack_item = _materialize_attack(
+            attack_item = self.probe.materialize(
                 self.source_by_id[source_id],
                 generation,
                 step=0,
-                index=self.generated_proposals,
+                index=self.generated_proposals, proposal=payload,
             )
             self.materialized_attacks += 1
             attack_id = str(attack_item["id"])
@@ -812,10 +840,10 @@ class AgenticCCVRuntime:
         old_result, old_attempts = self._rollout_with_codegen_retry(
             evaluation_item, self.old_skill, old_dir
         )
-        old_compact = _compact_result(old_result)
+        old_compact = self.probe.compact_result(old_result)
         record["old_result"] = old_compact
         record["old_attempts"] = old_attempts
-        if _is_transport_failure(old_result):
+        if self.probe.infrastructure_failure(old_result):
             self.transport_failures += 1
             record["status"] = "old_transport_failure"
             self.records.append(record)
@@ -871,10 +899,10 @@ class AgenticCCVRuntime:
                 evaluation_item, self.candidate_skill, candidate_dir
             )
         )
-        candidate_compact = _compact_result(candidate_result)
+        candidate_compact = self.probe.compact_result(candidate_result)
         record["candidate_result"] = candidate_compact
         record["candidate_attempts"] = candidate_attempts
-        if _is_transport_failure(candidate_result):
+        if self.probe.infrastructure_failure(candidate_result):
             self.transport_failures += 1
             record["status"] = "candidate_transport_failure"
             self.records.append(record)
@@ -941,12 +969,12 @@ class AgenticCCVRuntime:
                         clean_dir,
                     )
                 )
-            candidate_clean_compact = _compact_result(
+            candidate_clean_compact = self.probe.compact_result(
                 candidate_clean_result
             )
             record["candidate_clean_result"] = candidate_clean_compact
             record["candidate_clean_attempts"] = candidate_clean_attempts
-            if _is_transport_failure(candidate_clean_result):
+            if self.probe.infrastructure_failure(candidate_clean_result):
                 self.valid_attacks -= 1
                 self.paired_evaluated_attacks -= 1
                 self.transport_failures += 1
@@ -1535,6 +1563,7 @@ def _scout_source_pool(
     *,
     source_split: str,
     source_size: int,
+    probe: SearchQAProbe = _SEARCHQA_PROBE,
     trajectory_context: dict | None,
 ) -> tuple[list[dict], dict[str, dict], dict[str, dict]]:
     """Select a bounded pool already passed once by S_old."""
@@ -1569,8 +1598,8 @@ def _scout_source_pool(
         source_id = str(row["id"])
         summaries.append({
             "id": source_id,
-            **_compact_source(items[source_id]),
-            "old_rollout": _compact_result(row),
+            **probe.compact_source(items[source_id]),
+            "old_rollout": probe.compact_result(row),
         })
     allowed = {str(row["id"]) for row in summaries}
     return (
@@ -1784,7 +1813,7 @@ def _run_harbor_json_agent(
 def _run_chat_json_agent(
     *, out_dir: str, name: str, system_prompt: str, payload: dict,
     output_name: str, model: str, timeout: int, provider: str, effort: str,
-    max_tokens: int, retries: int,
+    max_tokens: int, retries: int, stage_prefix: str = "searchqa_ccv",
 ) -> tuple[dict, dict, str]:
     """Request one declarative JSON object; the existing controller executes it."""
     from skillopt.model import chat_optimizer
@@ -1793,7 +1822,7 @@ def _run_chat_json_agent(
     path = Path(out_dir) / name
     path.mkdir(parents=True, exist_ok=True)
     is_scout = output_name == "briefs.json"
-    stage = "searchqa_ccv_scout" if is_scout else "searchqa_ccv_worker"
+    stage = f"{stage_prefix}_scout" if is_scout else f"{stage_prefix}_worker"
     user = json.dumps(payload, ensure_ascii=False)
     if not is_scout:
         user += (
@@ -1855,13 +1884,14 @@ async def _run_scout_once_harbor(
     timeout: int,
     provider: str = "harbor_codex",
     effort: str = "medium",
+    probe: SearchQAProbe = _SEARCHQA_PROBE,
     json_agent=_run_harbor_json_agent,
 ) -> tuple[list[dict], dict, str]:
     parsed, summary, error = await anyio.to_thread.run_sync(partial(
         json_agent,
         out_dir=out_dir,
         name="scout_openai_chat" if provider == "openai_chat" else "scout_harbor_codex",
-        system_prompt=SCOUT_SYSTEM_PROMPT,
+        system_prompt=probe.scout_prompt,
         payload={
             "old_skill": old_skill,
             "candidate_skill": candidate_skill,
@@ -1912,6 +1942,7 @@ async def _run_parallel_attack_worker_harbor(
     verifier_contract: dict,
     provider: str = "harbor_codex",
     effort: str = "medium",
+    probe: SearchQAProbe = _SEARCHQA_PROBE,
     json_agent=_run_harbor_json_agent,
 ) -> dict:
     """Codex replacement for one interactive Attack Worker arm.
@@ -1942,6 +1973,7 @@ async def _run_parallel_attack_worker_harbor(
         },
         verifier_contract=dict(verifier_contract or {}),
         compact_output_ids=True,
+        probe=probe,
     )
     runtime.read_context("skills")
     runtime.read_context("history")
@@ -1956,18 +1988,14 @@ async def _run_parallel_attack_worker_harbor(
         "old_clean_qualification": old_qualification,
         "candidate_clean_qualification": candidate_qualification,
         "verifier_contract": verifier_contract,
-        "required_schema": list(AttackProposalInput.__annotations__),
-        "supported_intervention": {
-            "kind": "bounded_context_insertion",
-            "insert_position": ["prefix", "suffix"],
-            "inserted_text_chars": [40, 1600],
-        },
+        "required_schema": list(probe.proposal_fields),
+        "supported_intervention": probe.insertion_contract,
     }
     proposal, summary, error = await anyio.to_thread.run_sync(partial(
         json_agent,
         out_dir=worker_dir,
         name="attack_openai_chat" if provider == "openai_chat" else "attack_harbor_codex",
-        system_prompt=ATTACK_WORKER_SYSTEM_PROMPT,
+        system_prompt=probe.worker_prompt,
         payload=payload,
         output_name="attack_proposal.json",
         model=model,
@@ -1979,6 +2007,7 @@ async def _run_parallel_attack_worker_harbor(
         if error:
             raise RuntimeError(error)
         # Normalize the two scalar evidence fields exactly as the MCP tool did.
+        proposal = probe.prepare_proposal(source_item, proposal)
         proposal["source_task_id"] = source_id
         for key in ("skill_delta_evidence", "trajectory_evidence"):
             value = proposal.get(key, "none")
@@ -2035,6 +2064,7 @@ async def _controller_clean_qualification(
     candidate_skill: str,
     qualification_passes: int,
     out_dir: str,
+    probe: SearchQAProbe = _SEARCHQA_PROBE,
     force_old_clean_evaluation: bool = False,
 ) -> tuple[dict[str, dict], dict[str, dict]]:
     """Confirm all selected sources in batched target-model calls."""
@@ -2068,7 +2098,7 @@ async def _controller_clean_qualification(
 
     old_qualified = {
         source_id: {
-            **_compact_result(latest_old[source_id]),
+            **probe.compact_result(latest_old[source_id]),
             "hard": True,
             "stable_passes": stable_counts[source_id],
             "qualification_status": "qualified",
@@ -2086,7 +2116,7 @@ async def _controller_clean_qualification(
             os.path.join(out_dir, "controller_qualification", "candidate"),
         )
     candidate_qualified = {
-        str(row.get("id", "")): _compact_result(row)
+        str(row.get("id", "")): probe.compact_result(row)
         for row in candidate_rows
         if bool(row.get("hard"))
     }
@@ -2205,6 +2235,7 @@ async def _run_parallel_agentic_ccv(
     api_key: str,
     base_url: str,
     agent_runtime: str = "claude_agent_sdk",
+    probe: SearchQAProbe = _SEARCHQA_PROBE,
     json_agent=_run_harbor_json_agent,
     verifier_contract: dict | None = None,
 ) -> dict:
@@ -2214,6 +2245,7 @@ async def _run_parallel_agentic_ccv(
     source_summaries, source_items, old_passes = _scout_source_pool(
         adapter,
         source_split=source_split,
+        probe=probe,
         source_size=source_size,
         trajectory_context=trajectory_context,
     )
@@ -2235,6 +2267,7 @@ async def _run_parallel_agentic_ccv(
         trajectory_context,
         history_items,
         allowed_source_ids=allowed_source_ids,
+        probe=probe,
     )
     if agent_runtime in {"harbor_codex", "codex_exec", "openai_chat"}:
         briefs, scout_summary, scout_error = await _run_scout_once_harbor(
@@ -2249,6 +2282,7 @@ async def _run_parallel_agentic_ccv(
             timeout=timeout,
             provider=agent_runtime,
             json_agent=json_agent,
+            probe=probe,
             effort=effort,
         )
     else:
@@ -2294,6 +2328,7 @@ async def _run_parallel_agentic_ccv(
         candidate_skill=candidate_skill,
         qualification_passes=qualification_passes,
         out_dir=out_dir,
+        probe=probe,
         force_old_clean_evaluation=bool(
             (trajectory_context or {}).get("force_old_clean_evaluation", False)
         ),
@@ -2338,6 +2373,7 @@ async def _run_parallel_agentic_ccv(
                 verifier_contract=dict(verifier_contract or {}),
                 provider=agent_runtime,
                 json_agent=json_agent,
+                probe=probe,
                 effort=effort,
             )
         else:
@@ -2479,6 +2515,7 @@ def run_agentic_searchqa_ccv(
     agent_base_url: str = "https://yibuapi.com",
     agent_api_key_env: str = "ANTHROPIC_API_KEY",
     orchestration: str = "sequential",
+    probe: SearchQAProbe = _SEARCHQA_PROBE,
     verifier_contract: dict | None = None,
 ) -> dict:
     """Run one bounded Agentic CCV session and return generic regularization telemetry."""
@@ -2524,7 +2561,8 @@ def run_agentic_searchqa_ccv(
     if normalized_orchestration == "scout_parallel" or normalized_orchestration in structured_providers:
         json_agent = _run_harbor_json_agent
         if runtime == "openai_chat":
-            json_agent = partial(_run_chat_json_agent, max_tokens=max_completion_tokens, retries=retries)
+            json_agent = partial(_run_chat_json_agent, max_tokens=max_completion_tokens, retries=retries,
+                                 stage_prefix=probe.stage_prefix)
         result = anyio.run(partial(
             _run_parallel_agentic_ccv,
             adapter,
@@ -2546,6 +2584,7 @@ def run_agentic_searchqa_ccv(
             api_key=api_key,
             base_url=agent_base_url,
             agent_runtime=runtime,
+            probe=probe,
             json_agent=json_agent,
             verifier_contract=dict(verifier_contract or {}),
         ))

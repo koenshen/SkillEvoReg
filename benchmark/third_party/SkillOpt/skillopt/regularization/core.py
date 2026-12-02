@@ -806,7 +806,7 @@ class SkillEvoReg:
                 handle, ensure_ascii=False, indent=2,
             )
         if self.ccv_provider == "openai_chat" and result.status in {"error", "provider_unavailable"}:
-            raise RuntimeError(f"SearchQA Chat CCV failed after {len(attempts)} attempts: {result.error}")
+            raise RuntimeError(f"Chat CCV failed after {len(attempts)} attempts: {result.error}")
         return result, schedule
 
     def run_epoch_feedback(self, *, evidence: dict, out_dir: str) -> dict:

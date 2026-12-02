@@ -1,4 +1,4 @@
-"""Exact candidate rejection on SearchQA's two independent paired dev passes."""
+"""Exact candidate rejection on two paired dev passes with binary scores."""
 from __future__ import annotations
 
 import hashlib
@@ -10,7 +10,8 @@ from skillopt.utils import compute_score
 
 
 def _valid_call(row):
-    return row.get("agent_ok") is not False and row.get("phase") not in {"timeout", "error"}
+    return (row.get("agent_ok") is not False and not row.get("verifier_error")
+            and row.get("phase") not in {"timeout", "error"})
 
 
 class PairedDevHistory:
@@ -24,7 +25,7 @@ class PairedDevHistory:
             if _valid_call(row):
                 qid = str(row["id"])
                 if row["hard"] not in (0, 1):
-                    raise ValueError(f"Expected binary EM on dev question {qid}")
+                    raise ValueError(f"Expected a binary score on dev question {qid}")
                 correct, seen = self.counts.get(qid, (0, 0))
                 self.counts[qid] = (correct + int(row["hard"]), seen + 1)
 
@@ -102,10 +103,10 @@ def _evaluate(adapter, items, skill, folder):
     results = adapter.rollout(items, skill, str(folder))
     rows = {str(row["id"]): row for row in results}
     if len(rows) != len(results) or rows.keys() != {str(item["id"]) for item in items}:
-        raise ValueError(f"Unexpected, duplicate or missing SearchQA dev answers: {folder}")
+        raise ValueError(f"Unexpected, duplicate or missing paired dev answers: {folder}")
     for row in results:
         if row["hard"] not in (0, 1) or not 0 <= row["soft"] <= 1:
-            raise ValueError(f"Invalid EM/F1 in paired dev results: {folder}")
+            raise ValueError(f"Invalid hard/soft scores in paired dev results: {folder}")
     return rows
 
 
@@ -128,7 +129,7 @@ def screen_paired_candidate(*, adapter, panels, incumbent, candidate, directory,
     ids = [str(item["id"]) for item in item_lists[0]]
     ids2 = [str(item["id"]) for item in item_lists[1]]
     if not ids or len(set(ids)) != len(ids) or ids2 != ids:
-        raise ValueError("The two SearchQA repeats must contain identical unique dev IDs in source order")
+        raise ValueError("The two repeats must contain identical unique dev IDs in source order")
     if not history.counts.keys() <= set(ids):
         raise ValueError("The dev panel has changed")
     by_id = [{str(item["id"]): item for item in items} for items in item_lists]

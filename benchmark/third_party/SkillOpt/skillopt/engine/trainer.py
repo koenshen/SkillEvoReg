@@ -664,7 +664,7 @@ def _extract_failure_patterns(
     return patterns
 
 
-def _format_step_buffer(buffer: list[dict]) -> str:
+def _format_step_buffer(buffer: list[dict], *, hard_metric: str = "EM") -> str:
     """Format the unified step buffer into a single context block.
 
     Each entry captures what happened at a previous step: failure patterns
@@ -702,7 +702,7 @@ def _format_step_buffer(buffer: list[dict]) -> str:
             if "score_after_interval" in entry:
                 bounds = entry["score_after_interval"]
                 score_after = (
-                    f"EM in [{bounds['lower']:.4f}, {bounds['upper']:.4f}] "
+                    f"{hard_metric} in [{bounds['lower']:.4f}, {bounds['upper']:.4f}] "
                     f"after {bounds['evaluated_requests']}/{bounds['n_total']} answers; "
                     f"rejection proven by {bounds['reason']}"
                 )
@@ -1326,12 +1326,21 @@ def _build_step_local_ccv_feedback(ccv: dict) -> dict | None:
             continue
         pattern = record.get("pattern") or {}
         generation = record.get("generation") or {}
-        counterexamples.append({
+        example = {
             "attack_id": record.get("attack_id"),
             "source_id": record.get("source_id"),
             "hypothesis": pattern.get("incidental_assumption", ""),
             "intervention": generation.get("intervention", ""),
-        })
+        }
+        # BIRD can show which two queries actually ran, independently of
+        # the scout's predicted failure mechanism.
+        if "predicted_sql" in (record.get("candidate_result") or {}):
+            example["observed_pair"] = {
+                side: {key: value for key, value in (record.get(side) or {}).items()
+                       if key in {"db_id", "predicted_sql", "hard", "exec_status", "fail_reason"}}
+                for side in ("old_result", "candidate_result")
+            }
+        counterexamples.append(example)
     return {
         "status": "ok",
         "source": "SkillEvoReg",
@@ -1651,7 +1660,7 @@ class ReflACTTrainer:
         if train_stop_enabled and not screen_enabled:
             raise ValueError("Training early stop requires paired dev screening")
         if screen_enabled and not (
-            cfg.get("env") == "searchqa" and regularization is not None
+            cfg.get("env") in {"searchqa", "bird"} and regularization is not None
             and regularization_step_local_pipeline and not regularization.epoch_agents_enabled
             and int(cfg.get("paired_selection_repeats", 0)) == 2
             and cfg.get("use_gate", True) and cfg.get("gate_metric", "hard") == "hard"
@@ -1659,7 +1668,7 @@ class ReflACTTrainer:
             and not cfg.get("use_slow_update") and not cfg.get("epoch_end_eval_script")
             and not cfg.get("eval_test")
         ):
-            raise ValueError("Paired screening requires the fixed SearchQA step-local training protocol")
+            raise ValueError("Paired screening requires the fixed SearchQA or BIRD step-local training protocol")
         # Check before overwriting the original config of a resumed run.
         config_path = Path(out_root) / "config.json"
         if config_path.is_file():
@@ -1672,6 +1681,8 @@ class ReflACTTrainer:
                     "steps_per_epoch", "seed", "split_dir", "sel_env_num", "batch_size",
                     "target_model", "optimizer_model", "regularization_embedding_model",
                 )
+                if "bird" in (cfg.get("env"), prior.get("env")):
+                    identity_fields += ("env", "db_root", "sql_timeout")
                 for key in identity_fields:
                     if prior.get(key) != cfg.get(key):
                         raise ValueError(f"Cannot resume a different early-stop protocol: {key}")
@@ -2251,7 +2262,9 @@ class ReflACTTrainer:
                     pred_dir = os.path.join(rollout_dir, "predictions")
 
                     # Build step context from buffer
-                    step_buffer_context = _format_step_buffer(step_buffer)
+                    step_buffer_context = _format_step_buffer(
+                        step_buffer, hard_metric="EX" if cfg.get("env") == "bird" else "EM",
+                    )
                     if regularization_feedback_context:
                         step_buffer_context = (
                             f"{regularization_feedback_context}\n\n{step_buffer_context}"
@@ -2887,7 +2900,7 @@ class ReflACTTrainer:
                     gate = GateResult(action="reject", current_skill=current_skill,
                                       current_score=paired_current_gate_score, best_skill=best_skill,
                                       best_score=best_score, best_step=best_step)
-                    # The upper bound proves rejection. Neither EM nor a precise
+                    # The upper bound proves rejection. Neither a hard score nor a precise
                     # causal breakdown of rejection reasons was measured.
                     step_rec["skillevoreg"] = {
                         "decision": {"action": "regularization_reject", "accepted": False,

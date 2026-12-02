@@ -43,6 +43,8 @@ def _register_builtins() -> None:
         _ENV_REGISTRY["alfworld"] = ALFWorldAdapter
     except ImportError:
         pass  # ALFWorld deps not installed — skip
+    from skillopt.envs.bird.adapter import BirdAdapter
+    _ENV_REGISTRY["bird"] = BirdAdapter
     try:
         from skillopt.envs.searchqa.adapter import SearchQAAdapter
         _ENV_REGISTRY["searchqa"] = SearchQAAdapter

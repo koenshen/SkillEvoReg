@@ -1,0 +1,15 @@
+# Retain the native paired-selection, regularization and CCV schedule.
+_base_: ../searchqa/skillevoreg.yaml
+model:
+  azure_openai_endpoint: ''  # Supplied by the launch environment.
+train:
+  train_size: 834
+  steps_per_epoch: 21
+env:
+  name: bird
+  skill_init: benchmark/third_party/SkillOpt/skillopt/envs/bird/skills/initial.md
+  split_dir: /mnt/sdd3/xuancheng/code/github/SkillOpt/data/bird_split
+  db_root: /mnt/sdd3/xuancheng/code/github/bird-text-to-sql-260820/data_dev/dev_databases
+  exec_timeout: 300
+  sql_timeout: 30
+  out_root: benchmark/outputs/skillopt/bird/skillevoreg/train

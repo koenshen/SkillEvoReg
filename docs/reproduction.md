@@ -211,3 +211,51 @@ against the archived answers and their recorded usage, run:
 ```bash
 .venv/bin/python -B scripts/replay_searchqa_early_stop.py /absolute/path/to/original_run
 ```
+
+## Fixed BIRD with SkillEvoReg
+
+Run these commands from this repository on the CPU, using its uv environment and
+the DeepSeek and SiliconFlow environment variables in the fixed SearchQA section.
+The BIRD runner accepts `--split-dir`, `--db-root` and `--output-root`.
+Defaults use the fixed splits in
+`/mnt/sdd3/xuancheng/code/github/SkillOpt/data/bird_split` and read-only
+SQLite databases in
+`/mnt/sdd3/xuancheng/code/github/bird-text-to-sql-260820/data_dev/dev_databases`.
+All training, inference and scoring code comes from this SkillEvoReg checkout.
+
+```bash
+# Small train/dev check using the configured services
+.venv/bin/python -Bu scripts/run_bird_fixed.py --check
+
+# Each command below starts one independent full run
+.venv/bin/python -Bu scripts/run_bird_fixed.py --full
+.venv/bin/python -Bu scripts/run_bird_fixed.py --full --early-stop mild
+.venv/bin/python -Bu scripts/run_bird_fixed.py --full --early-stop rho075
+.venv/bin/python -Bu scripts/run_bird_fixed.py --full --early-stop rho050
+```
+
+The split contains 834 training, 200 dev and 500 test questions. One epoch has
+20 batches of 40 and one of 34. The full budget is 8 epochs (168 steps).
+The original mode evaluates the candidate and incumbent on two full dev passes.
+All three early-stop modes evaluate the incumbent in full and screen candidates
+on the hardest dev questions first, in blocks of four different IDs on both
+passes. The mild mode retains the full training budget. Training early stop can
+first trigger at step 126 for `rho075` or 84 for `rho050`, subject to the
+native no-progress rule.
+
+All modes use the same training-only counterexample check. A change to the
+candidate skill can motivate adding one verified schema note to a training
+prompt. Both skills must solve the unmodified source; on the modified prompt
+the incumbent must still pass and the candidate fail to record a regression.
+A confirmed regression feeds the existing local edit before dev selection.
+The predicted failure is a hypothesis. SQLite execution accuracy (EX)
+determines the observed outcome.
+
+After training, the runner freezes the checkpoint with the highest epoch-end
+dev score and evaluates it once on all 500 test IDs. The two SQL result sets
+are compared in the same read-only database with a shared 30-second deadline.
+Each full run creates a model-, time- and mode-labelled directory under
+`~/bird-original-runs/`. Use `delivery.json` to identify the frozen skill,
+`summary.json` for test EX, `test/results.jsonl` for individual answers and
+`phase_token_usage.json` for separate train/dev and test LLM usage and
+embedding usage. Keep the manifest and effective config with the run.

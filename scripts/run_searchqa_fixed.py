@@ -16,6 +16,11 @@ ROOT = Path(__file__).resolve().parents[1]
 HOST = ROOT / "benchmark/third_party/SkillOpt"
 DRIVER = ROOT / "benchmark/scripts/run_skillopt.py"
 DEFAULT_SPLIT = Path("/mnt/sdd3/xuancheng/code/github/SkillOpt/data/searchqa_split")
+BIRD_SPLIT = Path("/mnt/sdd3/xuancheng/code/github/SkillOpt/data/bird_split")
+BIRD_DATABASES = Path("/mnt/sdd3/xuancheng/code/github/bird-text-to-sql-260820/data_dev/dev_databases")
+sys.path.insert(0, str(HOST))
+from skillopt.config import load_config
+
 LIMITS = {role: f"{role.upper()}_OPENAI_COMPATIBLE_MAX_TOKENS" for role in ("target", "optimizer")}
 
 
@@ -49,13 +54,38 @@ def checked_splits(base):
     return result
 
 
-def build_config(split_dir, train_dir, smoke, early_stop=None):
+def checked_bird_splits(base, db_root):
+    # The SHA-256 of the full file pins question order, prompt, evidence and gold SQL.
+    reference = json.loads((ROOT / "data/manifests/bird_fixed.json").read_text())
+    result = {}
+    db_ids = set()
+    for split, count in (("train", 834), ("val", 200), ("test", 500)):
+        path = base / split / "items.json"
+        data = path.read_bytes()
+        digest = hashlib.sha256(data).hexdigest()
+        rows = json.loads(data)
+        if (digest != reference[split] or len(rows) != count
+                or len({str(row["id"]) for row in rows}) != count):
+            raise ValueError(f"BIRD {split} differs from the fixed split: {path}")
+        db_ids.update(row["db_id"] for row in rows)
+        result[split] = {"count": count, "sha256": digest, "path": str(path)}
+    for db_id in sorted(db_ids):
+        path = db_root / db_id / f"{db_id}.sqlite"
+        with path.open("rb") as database:
+            if database.read(16) != b"SQLite format 3\x00":
+                raise ValueError(f"Invalid SQLite database: {path}")
+    return result
+
+
+def build_config(split_dir, train_dir, smoke, early_stop=None, *, benchmark="searchqa", db_root=None):
     model = required("OPENAI_COMPATIBLE_MODEL")
     workers = int(required("SKILLOPT_WORKERS"))
     limits = {role: int(required(env)) for role, env in LIMITS.items()}
     if min(workers, *limits.values()) < 1:
         raise ValueError("Workers and token limits must be positive")
-    config = yaml.safe_load((ROOT / "configs/skillopt/searchqa/skillevoreg.yaml").read_text())
+    config = load_config(str(ROOT / "configs/skillopt" / benchmark / "skillevoreg.yaml"))
+    if db_root is not None:
+        config["env"]["db_root"] = str(db_root)
     config["model"].update(optimizer=model, target=model, rewrite_max_completion_tokens=limits["optimizer"])
     config["env"].update(split_dir=str(split_dir), out_root=str(train_dir), workers=workers,
                          analyst_workers=workers, max_completion_tokens=limits["target"])
@@ -150,29 +180,36 @@ def read_audit(out, phase, config):
     return {"llm": llm, "successful_calls_by_role": roles, "embedding": emb}
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+def main(benchmark="searchqa"):
+    bird = benchmark == "bird"
+    parser = argparse.ArgumentParser(description=f"Run the fixed {benchmark} benchmark with SkillEvoReg.")
     group = parser.add_mutually_exclusive_group(required=True)
-    group.add_argument("--check", action="store_true", help="One small train/dev step and service checks; no test")
-    group.add_argument("--full", action="store_true", help="80 training steps and one final frozen test")
+    group.add_argument("--check", action="store_true", help="One small train/dev step; no test inference")
+    group.add_argument("--full", action="store_true", help="Full training budget and one final frozen test")
     parser.add_argument("--early-stop", choices=("mild", "rho050", "rho075"),
                         help="Screen paired dev in blocks of four IDs; rho modes also enable adaptive training stop.")
-    parser.add_argument("--split-dir", type=Path, default=DEFAULT_SPLIT)
+    parser.add_argument("--split-dir", type=Path, default=BIRD_SPLIT if bird else DEFAULT_SPLIT)
+    if bird:
+        parser.add_argument("--db-root", type=Path, default=BIRD_DATABASES,
+                            help="Read-only BIRD databases under <db_id>/<db_id>.sqlite")
     parser.add_argument("--output-root", type=Path, help="Parent for fresh model- and time-stamped run directories")
     args = parser.parse_args()
     for name in ("OPENAI_COMPATIBLE_API_KEY", "OPENAI_COMPATIBLE_BASE_URL",
                  "EMBEDDING_API_KEY", "EMBEDDING_BASE_URL"):
         required(name)
     split_dir = args.split_dir.resolve()
-    splits = checked_splits(split_dir)
+    db_root = args.db_root.resolve() if bird else None
+    splits = checked_bird_splits(split_dir, db_root) if bird else checked_splits(split_dir)
     mode = "check" if args.check else "original"
     if args.early_stop:
         mode = f"check_{args.early_stop}" if args.check else args.early_stop
     slug = re.sub(r"[^A-Za-z0-9_.-]+", "-", required("OPENAI_COMPATIBLE_MODEL"))
-    parent = args.output_root or Path.home() / ("searchqa-verification-runs" if args.check else "searchqa-original-runs")
+    run_kind = "verification" if args.check else "original"
+    parent = args.output_root or Path.home() / f"{benchmark}-{run_kind}-runs"
     out = parent.resolve() / f"skillevoreg_{slug}_{datetime.now():%Y%m%d_%H%M%S_%f}_{mode}"
     train_dir = out / "train"
-    config = build_config(split_dir, train_dir, args.check, early_stop=args.early_stop)
+    config = build_config(split_dir, train_dir, args.check, early_stop=args.early_stop,
+                          benchmark=benchmark, db_root=db_root)
     env = dict(os.environ, PYTHONPATH=os.pathsep.join(map(str, [HOST, ROOT])),
                SKILLEVOREG_OPENAI_COMPATIBLE="1", PYTHONDONTWRITEBYTECODE="1")
     out.mkdir(parents=True, exist_ok=False)
@@ -180,12 +217,15 @@ def main():
     cfg = out / "effective_config.yaml"
     cfg.write_text(yaml.safe_dump(config, sort_keys=False))
     revision = subprocess.check_output(["git", "-C", str(ROOT), "rev-parse", "HEAD"], text=True).strip()
-    save(out / "manifest.json", {"commit": revision, "mode": mode, "splits": splits,
-                                "model": config["model"]["target"], "embedding_model": config["regularization"]["embedding_model"],
-                                "chat_url": env["OPENAI_COMPATIBLE_BASE_URL"], "embedding_url": env["EMBEDDING_BASE_URL"]})
+    manifest = {"commit": revision, "mode": mode, "splits": splits,
+                "model": config["model"]["target"], "embedding_model": config["regularization"]["embedding_model"],
+                "chat_url": env["OPENAI_COMPATIBLE_BASE_URL"], "embedding_url": env["EMBEDDING_BASE_URL"]}
+    if bird:
+        manifest.update(benchmark=benchmark, db_root=str(db_root))
+    save(out / "manifest.json", manifest)
 
     phases = {}
-    if args.check:
+    if args.check and not bird:
         # These checks never consume a test prediction. Use the same provider as the native trainer.
         run_phase([ROOT / "scripts/check_searchqa_ccv.py", "--config", cfg,
                    "--out-root", out / "ccv_check"], env, out, "ccv_check")
@@ -229,9 +269,18 @@ def main():
         results = [json.loads(line) for line in (test_dir / "results.jsonl").read_text().splitlines()]
         ids = {str(row["id"]) for row in results}
         expected = {str(row["id"]) for row in json.loads((split_dir / "test/items.json").read_text())}
-        if test["n_items"] != 1400 or len(results) != 1400 or ids != expected:
-            raise RuntimeError("Final test did not cover all 1,400 fixed IDs exactly once")
-        report["test"] = {"n_items": len(results), "em": test["hard"], "f1": test["soft"],
+        count = splits["test"]["count"]
+        if test["n_items"] != count or len(results) != count or ids != expected:
+            raise RuntimeError(f"Final test did not cover all {count:,} fixed IDs exactly once")
+        if bird:
+            if any(row.get("hard") not in (0, 1) for row in results):
+                raise RuntimeError("BIRD test returned a nonbinary execution score")
+            metrics = {"ex": sum(row["hard"] for row in results) / count}
+            if not math.isclose(metrics["ex"], test["hard"], abs_tol=1e-6):
+                raise RuntimeError("BIRD test summary disagrees with the individual EX scores")
+        else:
+            metrics = {"em": test["hard"], "f1": test["soft"]}
+        report["test"] = {"n_items": len(results), **metrics,
                           "failed": sum(row.get("agent_ok") is False for row in results)}
         phases["test"] = read_audit(out, "test", config)
         save(out / "phase_token_usage.json", phases)
